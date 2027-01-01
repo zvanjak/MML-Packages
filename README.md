@@ -172,4 +172,4 @@ Pass the actual extracted directory as `MML_INSTALLED_PREFIX`. On multi-configur
 
 ## License
 
-MML Packages is released under the [MML-Packages License](LICENSE.md): free for personal, educational and non-commercial academic use; commercial use needs a paid license. The bundled MML Core is MIT licensed, and the headers that moved from MML Core to `mml_ext` keep their MIT notices, see the [MML Core notice](licenses/MML-Core-LICENSE.md). Binary archives contain both license texts under `licenses/`; keep them with redistributed copies.
+MML Packages is released under the [MML-Packages License](LICENSE.md): free for personal, educational and non-commercial academic use; commercial use needs a paid license. That covers the Optimization, PDE, Fourier, Statistics and Symbolic packages. The `mml_ext` extension is [MIT licensed](include/mml_ext/LICENSE.md), and so is the bundled [MML Core](licenses/MML-Core-LICENSE.md). Binary archives contain all three license texts under `licenses/`; keep them with redistributed copies.

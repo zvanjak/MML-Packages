@@ -12,7 +12,7 @@
 ///         function identities (sqrt(0), exp(log(x)) -> x, log(exp(x)) -> x).        ///
 ///                                                                                   ///
 ///  Copyright:   (c) 2024-2026 Zvonimir Vanjak                                       ///
-///  License:     MIT License (see LICENSE.md)                                        ///
+///  License:     MML-Packages License (see LICENSE.md)                                ///
 ///////////////////////////////////////////////////////////////////////////////////////////
 
 #ifndef MML_SYMBOLIC_SIMPLIFIER_H

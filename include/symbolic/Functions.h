@@ -5,7 +5,7 @@
 ///  Description: Transcendental function expression nodes (sin, cos, exp, log, etc.) ///
 ///                                                                                   ///
 ///  Copyright:   (c) 2024-2026 Zvonimir Vanjak                                       ///
-///  License:     MIT License (see LICENSE.md)                    ///
+///  License:     MML-Packages License (see LICENSE.md)            ///
 ///               Copyright (c) 2024-2026 Zvonimir Vanjak                                       ///
 ///                                                     ///
 ///////////////////////////////////////////////////////////////////////////////////////////

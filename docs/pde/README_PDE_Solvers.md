@@ -343,7 +343,7 @@ Found a bug? Have a feature request? Want to improve documentation?
 
 ## 📄 License
 
-MinimalMathLibrary is released under the MIT License — free for personal, academic, and commercial use.
+The PDE package is released under the [MML-Packages License](../../LICENSE.md): free for personal, educational and non-commercial academic use; commercial use needs a paid license.
 
 See [LICENSE.md](../../LICENSE.md) for details.
 

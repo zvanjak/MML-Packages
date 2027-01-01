@@ -5,6 +5,11 @@ Copyright (c) 2024-2026 Zvonimir Vanjak. All rights reserved.
 MML-Packages is licensed separately from the MinimalMathLibrary (MML) core. MML core components
 vendored under `libs/mml` remain under the MIT License; see `licenses/MML-Core-LICENSE.md`.
 
+The `mml_ext` extension is also MIT licensed: `include/mml_ext/` and the matching `mml_ext`
+folders with its guides, demos, examples and tests. See `include/mml_ext/LICENSE.md`. In the terms
+below, "MML-Packages" means everything else: the Optimization, PDE, Fourier, Statistics and
+Symbolic packages.
+
 ## Free Uses
 
 Permission is granted, free of charge, to use MML-Packages for:
@@ -36,7 +41,7 @@ Contact the project owner for commercial licensing.
 ## MML Core And Visualizers
 
 MML core is a dependency of MML-Packages and remains MIT licensed. This license does not reduce or
-replace the MIT grant for MML core.
+replace the MIT grant for MML core or for `mml_ext`.
 
 Prebuilt MML Visualizers bundled under `tools/visualizers/` are licensed separately under the MML
 Visualizers License in `tools/visualizers/LICENSE.md`.

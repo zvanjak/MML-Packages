@@ -8,7 +8,7 @@
 ///               parenthesizes).                                                       ///
 ///                                                                                   ///
 ///  Copyright:   (c) 2024-2026 Zvonimir Vanjak                                       ///
-///  License:     MIT License (see LICENSE.md)                                        ///
+///  License:     MML-Packages License (see LICENSE.md)                                ///
 ///////////////////////////////////////////////////////////////////////////////////////////
 
 #ifndef MML_SYMBOLIC_PRETTY_H

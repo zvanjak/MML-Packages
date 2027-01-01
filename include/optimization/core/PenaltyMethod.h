@@ -6,7 +6,7 @@
 ///               factory functions (split from OptimizationProblem.h)               ///
 ///                                                                                   ///
 ///  Copyright:   (c) 2024-2026 Zvonimir Vanjak                                       ///
-///  License:     MIT License (see LICENSE.md)                    ///
+///  License:     MML-Packages License (see LICENSE.md)            ///
 ///////////////////////////////////////////////////////////////////////////////////////////
 
 #if !defined MML_OPTIMIZATION_PENALTYMETHOD_H

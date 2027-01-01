@@ -5,6 +5,8 @@ MinimalMathLibrary-ya0v), plus incubation code. The tree mirrors the MML directo
 layout, and **all namespaces/guards are unchanged** — migrating from pre-2.0 MML is
 just an include-path switch (`<mml/...>` → `<mml_ext/...>`).
 
+`mml_ext` is MIT licensed, see [LICENSE.md](LICENSE.md). The other packages in this repository are not.
+
 ## Contents
 
 **Exact/discrete arithmetic relocated from MML core (2026-11-13):**
