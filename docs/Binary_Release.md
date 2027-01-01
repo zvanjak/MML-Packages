@@ -6,7 +6,7 @@ Download the archive for your platform and `SHA256SUMS` from the [v0.1.1 release
 | --- | --- | --- |
 | `windows-x64-msvc143-md.zip` | Windows x64, MSVC 19.44 / v143 | Release, x64, dynamic MSVC runtime (`/MD`) |
 | `linux-x64-glibc-libstdcxx.tar.gz` | Ubuntu 24.04 x86-64, GCC 13.3 | glibc 2.39; libstdc++ with `_GLIBCXX_USE_CXX11_ABI=1` |
-| `macos-arm64-libcxx.tar.gz` | macOS 14 arm64, AppleClang 15 | macOS deployment target 14.0; libc++ |
+| `macos-arm64-libcxx.tar.gz` | macOS 26 arm64, AppleClang 21 | macOS deployment target 14.0; libc++ with `std::stop_token` (AppleClang 17 on macOS 15 is too old) |
 
 These are tested build environments, not a promise of compatibility with older operating systems or different C++ standard libraries. All platforms use C++20, matching package and MML Core headers, and five static libraries. On Windows, do not mix the archive with `/MT` or a different architecture. The same headers and libraries must come from one extracted archive.
 

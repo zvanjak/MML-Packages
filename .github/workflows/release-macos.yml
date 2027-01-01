@@ -12,6 +12,6 @@ jobs:
   validate:
     uses: ./.github/workflows/validate-release.yml
     with:
-      runner: macos-14
+      runner: macos-26
       archive_suffix: macos-arm64-libcxx
       archive_extension: tar.gz
