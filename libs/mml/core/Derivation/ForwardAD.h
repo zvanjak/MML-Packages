@@ -15,6 +15,8 @@
 #define MML_AD_FORWARD_AD_H
 
 #include <mml/MMLBase.h>
+#include <mml/core/Derivation/ADArithmetic.h>
+#include <algorithm>
 
 #include <cmath>
 #include <iostream>
@@ -44,6 +46,8 @@ namespace MML::AD
     template<typename T = Real>
     struct Dual
     {
+        static_assert(Detail::HasFloatingLeaf<T>::value, "Dual requires a floating-point leaf type");
+
         T value;  ///< Function value f(x)
         T deriv;  ///< Derivative f'(x)
 
@@ -84,9 +88,10 @@ namespace MML::AD
         }
 
         Dual& operator/=(const Dual& other) {
-            // (a + a'ε)/(b + b'ε) = a/b + (a'b - ab')/b² ε
-            deriv = (deriv * other.value - value * other.deriv) / (other.value * other.value);
-            value /= other.value;
+            const T quotient = value / other.value;
+            const T tangent = Detail::QuotientTangent(value, deriv, other.value, other.deriv);
+            value = quotient;
+            deriv = tangent;
             return *this;
         }
     };
@@ -113,9 +118,7 @@ namespace MML::AD
 
     template<typename T>
     Dual<T> operator/(const Dual<T>& a, const Dual<T>& b) {
-        // Quotient rule: (a,a') / (b,b') = (a/b, (a'b - ab')/b²)
-        T inv = T(1) / b.value;
-        return Dual<T>(a.value * inv, (a.deriv * b.value - a.value * b.deriv) * inv * inv);
+        return Dual<T>(a.value / b.value, Detail::QuotientTangent(a.value, a.deriv, b.value, b.deriv));
     }
 
     template<typename T>
@@ -179,121 +182,137 @@ namespace MML::AD
     // Mathematical functions
     //////////////////////////////////////////////////////////////////////////////////////////
 
-    /// Square root: d/dx(sqrt(x)) = 1/(2*sqrt(x))
+		/// Square root: d/dx(sqrt(x)) = 1/(2*sqrt(x))
     template<typename T>
     Dual<T> sqrt(const Dual<T>& x) {
-        T sq = std::sqrt(x.value);
-        return Dual<T>(sq, x.deriv / (T(2) * sq));
+			using std::sqrt;
+			T sq = sqrt(x.value);
+			// At 0 the slope is infinite, but what does not depend on the variable has the derivative 0
+			if (Detail::IsZero(x.deriv) && Detail::Primal(x.value) == 0)
+				return Dual<T>(sq, T(0));
+			return Dual<T>(sq, x.deriv / (T(2) * sq));
     }
 
     /// Power function: d/dx(x^n) = n*x^(n-1)
     template<typename T>
     Dual<T> pow(const Dual<T>& base, const Dual<T>& exp) {
-        if (exp.deriv == T(0)) {
-            // Constant exponent: d/dx(f^n) = n*f^(n-1)*f'
-            T p = std::pow(base.value, exp.value);
-            return Dual<T>(p, exp.value * std::pow(base.value, exp.value - T(1)) * base.deriv);
-        } else if (base.deriv == T(0)) {
-            // Constant base: d/dx(a^g) = a^g * ln(a) * g'
-            T p = std::pow(base.value, exp.value);
-            return Dual<T>(p, p * std::log(base.value) * exp.deriv);
-        } else {
-            // General case: d/dx(f^g) = f^g * (g' * ln(f) + g * f'/f)
-            T p = std::pow(base.value, exp.value);
-            T d = p * (exp.deriv * std::log(base.value) + exp.value * base.deriv / base.value);
-            return Dual<T>(p, d);
-        }
-    }
+			Detail::RequirePowerDomain(Detail::Primal(base), Detail::Primal(exp), Detail::IsConstantJet(exp));
+			return Detail::PowJetUnchecked(base, exp);
+		}
 
     template<typename T, typename S, typename = std::enable_if_t<std::is_arithmetic_v<S>>>
     Dual<T> pow(const Dual<T>& base, S exp) {
-        T p = std::pow(base.value, static_cast<T>(exp));
-        return Dual<T>(p, static_cast<T>(exp) * std::pow(base.value, static_cast<T>(exp) - T(1)) * base.deriv);
-    }
+			return pow(base, Dual<T>(T(exp)));
+		}
 
     template<typename T, typename S, typename = std::enable_if_t<std::is_arithmetic_v<S>>>
     Dual<T> pow(S base, const Dual<T>& exp) {
-        T b = static_cast<T>(base);
-        T p = std::pow(b, exp.value);
-        return Dual<T>(p, p * std::log(b) * exp.deriv);
-    }
+				return pow(Dual<T>(T(base)), exp);
+		}
 
     /// Exponential: d/dx(e^x) = e^x
     template<typename T>
     Dual<T> exp(const Dual<T>& x) {
-        T ex = std::exp(x.value);
-        return Dual<T>(ex, ex * x.deriv);
+			using std::exp;
+			T ex = exp(x.value);
+			return Dual<T>(ex, ex * x.deriv);
     }
 
     /// Natural logarithm: d/dx(ln(x)) = 1/x
     template<typename T>
     Dual<T> log(const Dual<T>& x) {
-        return Dual<T>(std::log(x.value), x.deriv / x.value);
-    }
+			using std::log;
+			return Dual<T>(log(x.value), x.deriv / x.value);
+		}
 
     /// Base-10 logarithm: d/dx(log10(x)) = 1/(x*ln(10))
     template<typename T>
     Dual<T> log10(const Dual<T>& x) {
-        static const T ln10 = std::log(T(10));
-        return Dual<T>(std::log10(x.value), x.deriv / (x.value * ln10));
-    }
+			using std::log;
+			using std::log10;
+			static const T ln10 = log(T(10));
+			return Dual<T>(log10(x.value), x.deriv / (x.value * ln10));
+		}
 
     /// Sine: d/dx(sin(x)) = cos(x)
     template<typename T>
     Dual<T> sin(const Dual<T>& x) {
-        return Dual<T>(std::sin(x.value), std::cos(x.value) * x.deriv);
-    }
+			using std::cos;
+			using std::sin;
+			return Dual<T>(sin(x.value), cos(x.value) * x.deriv);
+		}
 
     /// Cosine: d/dx(cos(x)) = -sin(x)
     template<typename T>
     Dual<T> cos(const Dual<T>& x) {
-        return Dual<T>(std::cos(x.value), -std::sin(x.value) * x.deriv);
-    }
+			using std::cos;
+			using std::sin;
+			return Dual<T>(cos(x.value), -sin(x.value) * x.deriv);
+		}
 
     /// Tangent: d/dx(tan(x)) = sec²(x) = 1/cos²(x)
     template<typename T>
     Dual<T> tan(const Dual<T>& x) {
-        T c = std::cos(x.value);
-        return Dual<T>(std::tan(x.value), x.deriv / (c * c));
-    }
+			using std::cos;
+			using std::tan;
+			T c = cos(x.value);
+			return Dual<T>(tan(x.value), x.deriv / (c * c));
+		}
 
     /// Arc sine: d/dx(asin(x)) = 1/sqrt(1-x²)
     template<typename T>
     Dual<T> asin(const Dual<T>& x) {
-        T denom = std::sqrt(std::max(T(1) - x.value * x.value, std::numeric_limits<T>::min()));
-        return Dual<T>(std::asin(x.value), x.deriv / denom);
-    }
+			using std::asin;
+			using std::sqrt;
+			if (Detail::IsZero(x.deriv) && std::abs(Detail::Primal(x.value)) == 1)
+				return Dual<T>(asin(x.value), T(0));
+			T denom = sqrt((T(1) - x.value) * (T(1) + x.value));
+			return Dual<T>(asin(x.value), x.deriv / denom);
+		}
 
     /// Arc cosine: d/dx(acos(x)) = -1/sqrt(1-x²)
     template<typename T>
     Dual<T> acos(const Dual<T>& x) {
-        T denom = std::sqrt(std::max(T(1) - x.value * x.value, std::numeric_limits<T>::min()));
-        return Dual<T>(std::acos(x.value), -x.deriv / denom);
-    }
+			using std::acos;
+			using std::sqrt;
+			if (Detail::IsZero(x.deriv) && std::abs(Detail::Primal(x.value)) == 1)
+				return Dual<T>(acos(x.value), T(0));
+			T denom = sqrt((T(1) - x.value) * (T(1) + x.value));
+			return Dual<T>(acos(x.value), -x.deriv / denom);
+		}
 
     /// Arc tangent: d/dx(atan(x)) = 1/(1+x²)
     template<typename T>
     Dual<T> atan(const Dual<T>& x) {
-        return Dual<T>(std::atan(x.value), x.deriv / (T(1) + x.value * x.value));
-    }
+			using std::atan;
+			return Dual<T>(atan(x.value), x.deriv / (T(1) + x.value * x.value));
+		}
 
     /// Hyperbolic sine: d/dx(sinh(x)) = cosh(x)
     template<typename T>
     Dual<T> sinh(const Dual<T>& x) {
-        return Dual<T>(std::sinh(x.value), std::cosh(x.value) * x.deriv);
-    }
+			using std::cosh;
+			using std::sinh;
+			return Dual<T>(sinh(x.value), cosh(x.value) * x.deriv);
+		}
 
     /// Hyperbolic cosine: d/dx(cosh(x)) = sinh(x)
     template<typename T>
     Dual<T> cosh(const Dual<T>& x) {
-        return Dual<T>(std::cosh(x.value), std::sinh(x.value) * x.deriv);
-    }
+			using std::cosh;
+			using std::sinh;
+			return Dual<T>(cosh(x.value), sinh(x.value) * x.deriv);
+		}
 
-    /// Hyperbolic tangent: d/dx(tanh(x)) = sech²(x) = 1 - tanh²(x)
+    /// Hyperbolic tangent: d/dx(tanh(x)) = sech²(x)
     template<typename T>
     Dual<T> tanh(const Dual<T>& x) {
-        T th = std::tanh(x.value);
-        return Dual<T>(th, (T(1) - th * th) * x.deriv);
+			using std::exp;
+			using std::tanh;
+			// sech(x) from exp(-|x|): 1 - tanh²(x) cancels for large |x|
+			const T e = exp(x.value >= T(0) ? -x.value : x.value);
+			const T sech = T(2) * e / (T(1) + e * e);
+			return Dual<T>(tanh(x.value), sech * sech * x.deriv);
     }
 
     /// Absolute value: d/dx(|x|) = sign(x) = x/|x|
@@ -309,24 +328,29 @@ namespace MML::AD
     /// Floor function (derivative is 0 almost everywhere)
     template<typename T>
     Dual<T> floor(const Dual<T>& x) {
-        return Dual<T>(std::floor(x.value), T(0));
-    }
+			using std::floor;
+			return Dual<T>(floor(x.value), T(0));
+		}
 
     /// Ceiling function (derivative is 0 almost everywhere)
     template<typename T>
     Dual<T> ceil(const Dual<T>& x) {
-        return Dual<T>(std::ceil(x.value), T(0));
-    }
+			using std::ceil;
+			return Dual<T>(ceil(x.value), T(0));
+		}
 
     /// Two-argument arc tangent: atan2(y, x)
     template<typename T>
     Dual<T> atan2(const Dual<T>& y, const Dual<T>& x) {
         // d/dx atan2(y,x) = -y/(x²+y²)
         // d/dy atan2(y,x) = x/(x²+y²)
-        T denom = x.value * x.value + y.value * y.value;
-        T d = (x.value * y.deriv - y.value * x.deriv) / denom;
-        return Dual<T>(std::atan2(y.value, x.value), d);
-    }
+        // Scaled, because x² + y² can overflow or underflow
+        const T scale(std::max(std::abs(Detail::Primal(x.value)), std::abs(Detail::Primal(y.value))));
+        const T u = x.value / scale, v = y.value / scale;
+        T d = (u * y.deriv - v * x.deriv) / (u * u + v * v) / scale;
+				using std::atan2;
+				return Dual<T>(atan2(y.value, x.value), d);
+		}
 
     /// Fused multiply-add: fma(a, b, c) = a*b + c
     template<typename T>
@@ -353,8 +377,8 @@ namespace MML::AD
     /// @param f Function to differentiate
     /// @param x Point at which to compute derivative
     /// @return Pair of (f(x), f'(x))
-    template<typename F, typename T = Real>
-    std::pair<T, T> derivative(F&& f, T x) {
+    template<typename F, typename T = Real, typename = std::enable_if_t<Detail::HasFloatingLeaf<T>::value>>
+    std::pair<T, T> CalcDerivativeForwardAD(F&& f, T x) {
         Dual<T> xd(x, T(1));  // dx/dx = 1
         Dual<T> result = f(xd);
         return {result.value, result.deriv};
@@ -362,8 +386,8 @@ namespace MML::AD
 
     /// Compute gradient of f: R^n -> R at point x using forward-mode AD
     /// Requires n evaluations of f
-    template<typename F, typename T = Real>
-    std::vector<T> gradient(F&& f, const std::vector<T>& x) {
+    template<typename F, typename T = Real, typename = std::enable_if_t<Detail::HasFloatingLeaf<T>::value>>
+    std::vector<T> CalcGradientForwardAD(F&& f, const std::vector<T>& x) {
         std::vector<T> grad(x.size());
         std::vector<Dual<T>> xd(x.size());
         
@@ -390,6 +414,15 @@ namespace MML::AD
     using DualR = Dual<Real>;
     using DualD = Dual<double>;
     using DualF = Dual<float>;
+
+
+    // ---- Deprecated 2.0 spellings (CONTRACT_POLICY section 11) ----
+    template<typename F, typename T = Real, typename = std::enable_if_t<Detail::HasFloatingLeaf<T>::value>>
+    [[deprecated("use CalcDerivativeForwardAD()")]]
+    std::pair<T, T> derivative(F&& f, T x) { return CalcDerivativeForwardAD(std::forward<F>(f), x); }
+    template<typename F, typename T = Real, typename = std::enable_if_t<Detail::HasFloatingLeaf<T>::value>>
+    [[deprecated("use CalcGradientForwardAD()")]]
+    std::vector<T> gradient(F&& f, const std::vector<T>& x) { return CalcGradientForwardAD(std::forward<F>(f), x); }
 
 } // namespace MML::AD
 

@@ -13,6 +13,7 @@
 #if !defined MML_CONVOLUTION_H
 #define MML_CONVOLUTION_H
 
+#include <mml/MMLExceptions.h>
 #include "mml/mml_export.h"
 
 #include "MMLBase.h"

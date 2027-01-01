@@ -16,8 +16,19 @@
 #include <mml/MMLBase.h>
 #include <mml/base/Vector/VectorN.h>
 
+#include <algorithm>
+#include <limits>
+#include <string>
+
 namespace MML
 {
+	namespace Detail
+	{
+		/// Largest Real below 1. Rounding to Real can turn a coordinate just below 1 into 1
+		/// (from about 1.7e7 points for float), and sequence points must stay in [0,1).
+		inline constexpr Real LargestBelowOne = Real(1) - std::numeric_limits<Real>::epsilon() / 2;
+	}
+
 	///////////////////////////////////////////////////////////////////////////
 	///                          HaltonSequence                             ///
 	///////////////////////////////////////////////////////////////////////////
@@ -52,15 +63,21 @@ namespace MML
 		}
 
 		int dim() const { return _dim; }
-		void Reset(long startIndex = 1) { _index = startIndex; }
+		/// @throws ArgumentError if startIndex is negative (every point would be the origin)
+		void Reset(long startIndex = 1)
+		{
+			if (startIndex < 0)
+				throw ArgumentError("HaltonSequence: startIndex must be >= 0");
+			_index = startIndex;
+		}
 
-		/// @brief Van der Corput radical inverse of `i` in the given base.
+		/// @brief Van der Corput radical inverse of `i` in the given base, in [0,1).
 		static Real RadicalInverse(long i, int base)
 		{
-			Real f = REAL(1.0) / base;
-			Real r = REAL(0.0);
+			Real f = static_cast<MML::Real>(1.0) / base;
+			Real r = static_cast<MML::Real>(0.0);
 			while (i > 0) { r += f * (i % base); i /= base; f /= base; }
-			return r;
+			return std::min(r, Detail::LargestBelowOne);
 		}
 
 		/// @brief Fill out[0.._dim-1] with the next point in [0,1)^dim.
@@ -71,10 +88,14 @@ namespace MML
 		}
 
 		/// @brief Return the next point as a fixed-size vector (N must equal dim()).
+		/// @throws ArgumentError if N != dim(): Next(Real*) writes dim() values, so a mismatch
+		///         would write past the end of the vector (analysis v4, BASE D4).
 		template<int N>
 		VectorN<Real, N> Next()
 		{
 			static_assert(N >= 1, "HaltonSequence::Next<N> requires N >= 1");
+			if (N != _dim)
+				throw ArgumentError("HaltonSequence::Next<N>: N (" + std::to_string(N) + ") must equal dim() (" + std::to_string(_dim) + ")");
 			VectorN<Real, N> v;
 			Next(&v[0]);
 			return v;
@@ -114,7 +135,7 @@ namespace MML
 			for (int i = 0; i < 24; ++i) _iv[i] = iv0[i];
 			for (int k = 0; k < kMaxDim; ++k) _ix[k] = 0;
 			_in = 0;
-			_fac = REAL(1.0) / (unsigned(1) << kMaxBit);
+			_fac = static_cast<MML::Real>(1.0) / (unsigned(1) << kMaxBit);
 
 			// _iv[j*kMaxDim + k] is direction number for bit row j, dimension k.
 			for (int k = 0; k < kMaxDim; ++k)
@@ -163,15 +184,17 @@ namespace MML
 			for (int k = 0; k < _dim; ++k)
 			{
 				_ix[k] ^= _iv[im + k];
-				out[k] = _ix[k] * _fac;
+				out[k] = std::min(_ix[k] * _fac, Detail::LargestBelowOne);
 			}
 		}
 
-		/// @brief Return the next point as a fixed-size vector (1 <= N <= 6).
+		/// @brief Return the next point as a fixed-size vector (1 <= N <= 6, N must equal dim()).
 		template<int N>
 		VectorN<Real, N> Next()
 		{
 			static_assert(N >= 1 && N <= kMaxDim, "SobolSequence::Next<N> requires 1 <= N <= 6");
+			if (N != _dim)
+				throw ArgumentError("SobolSequence::Next<N>: N (" + std::to_string(N) + ") must equal dim() (" + std::to_string(_dim) + ")");
 			VectorN<Real, N> v;
 			Next(&v[0]);
 			return v;

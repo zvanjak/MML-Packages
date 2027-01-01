@@ -67,19 +67,35 @@ namespace MML
 	class ITensor2
 	{
 	public:
+		/// @deprecated Use numContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numContravar()")]]
+		int NumContravar() const { return numContravar(); }
+		/// @deprecated Use numCovar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numCovar()")]]
+		int NumCovar() const { return numCovar(); }
+		/// @deprecated Use isContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use isContravar()")]]
+		bool IsContravar(int index) const { return isContravar(index); }
+		/// @deprecated Use contract() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use contract()")]]
+		Real Contract() const { return contract(); }
 		virtual ~ITensor2() = default;
 
 		/** @brief Get the number of contravariant (upper) indices. */
-		virtual int   NumContravar() const = 0;
+		virtual int   numContravar() const = 0;
 		
 		/** @brief Get the number of covariant (lower) indices. */
-		virtual int   NumCovar() const = 0;
+		virtual int   numCovar() const = 0;
 
 		/** @brief Check if the index at position `index` is contravariant (upper). */
-		virtual bool  IsContravar(int index) const = 0;
+		virtual bool  isContravar(int index) const = 0;
 
 		/** @brief Check if the index at position `index` is covariant (lower). */
-		bool IsCovar(int index) const { return !IsContravar(index); }
+		bool IsCovar(int index) const { return !isContravar(index); }
 
 		/**
 		 * @brief Access tensor component (const).
@@ -106,7 +122,7 @@ namespace MML
 		 * @return Scalar result of contraction (trace)
 		 * @throws TensorCovarContravarNumError if tensor is not mixed type (1 up, 1 down)
 		 */
-		virtual Real Contract() const = 0;
+		virtual Real contract() const = 0;
 
 		/**
 		 * @brief Apply tensor as a multilinear form to two vectors.
@@ -138,16 +154,32 @@ namespace MML
 	class ITensor3
 	{
 	public:
+		/// @deprecated Use numContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numContravar()")]]
+		int NumContravar() const { return numContravar(); }
+		/// @deprecated Use numCovar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numCovar()")]]
+		int NumCovar() const { return numCovar(); }
+		/// @deprecated Use isContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use isContravar()")]]
+		bool IsContravar(int index) const { return isContravar(index); }
+		/// @deprecated Use contract() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use contract()")]]
+		VectorN<Real, N> Contract(int ind1, int ind2) const { return contract(ind1, ind2); }
 		virtual ~ITensor3() = default;
 
-		virtual int   NumContravar() const = 0;
-		virtual int   NumCovar() const = 0;
+		virtual int   numContravar() const = 0;
+		virtual int   numCovar() const = 0;
 
 		/** @brief Check if the index at position `index` is contravariant (upper). */
-		virtual bool  IsContravar(int index) const = 0;
+		virtual bool  isContravar(int index) const = 0;
 
 		/** @brief Check if the index at position `index` is covariant (lower). */
-		bool IsCovar(int index) const { return !IsContravar(index); }
+		bool IsCovar(int index) const { return !isContravar(index); }
 
 		/**
 		 * @brief Access tensor component.
@@ -162,6 +194,8 @@ namespace MML
 		 * @brief Contract two indices, producing a rank-1 tensor (vector).
 		 * 
 		 * Sums over the contracted index: result_a = sum_s T_{...s...s...}
+		 * The contracted slots must have opposite variance. The returned VectorN stores
+		 * components only; it does not carry the remaining slot's variance metadata.
 		 * where the two 's' positions are determined by ind1 and ind2.
 		 * 
 		 * @param ind1 First index to contract (0, 1, or 2)
@@ -169,7 +203,7 @@ namespace MML
 		 * @return VectorN<Real, N> - the contracted rank-1 result
 		 * @throws TensorIndexError if indices out of range or equal
 		 */
-		virtual VectorN<Real, N> Contract(int ind1, int ind2) const = 0;
+		virtual VectorN<Real, N> contract(int ind1, int ind2) const = 0;
 
 		/**
 		 * @brief Apply tensor as a multilinear form to three vectors.
@@ -200,16 +234,32 @@ namespace MML
 	class ITensor4
 	{
 	public:
+		/// @deprecated Use numContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numContravar()")]]
+		int NumContravar() const { return numContravar(); }
+		/// @deprecated Use numCovar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numCovar()")]]
+		int NumCovar() const { return numCovar(); }
+		/// @deprecated Use isContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use isContravar()")]]
+		bool IsContravar(int index) const { return isContravar(index); }
+		/// @deprecated Use contract() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use contract()")]]
+		Tensor2<N> Contract(int ind1, int ind2) const { return contract(ind1, ind2); }
 		virtual ~ITensor4() = default;
 
-		virtual int   NumContravar() const = 0;
-		virtual int   NumCovar() const = 0;
+		virtual int   numContravar() const = 0;
+		virtual int   numCovar() const = 0;
 
 		/** @brief Check if the index at position `index` is contravariant (upper). */
-		virtual bool  IsContravar(int index) const = 0;
+		virtual bool  isContravar(int index) const = 0;
 
 		/** @brief Check if the index at position `index` is covariant (lower). */
-		bool IsCovar(int index) const { return !IsContravar(index); }
+		bool IsCovar(int index) const { return !isContravar(index); }
 
 		/**
 		 * @brief Access tensor component.
@@ -225,6 +275,7 @@ namespace MML
 		 * @brief Contract two indices, producing a rank-2 tensor.
 		 * 
 		 * Sums over the contracted index: result_{ab} = sum_s T_{...s...s...}
+		 * The contracted slots must have opposite variance.
 		 * For example, contracting indices 0 and 2 of Riemann R^i_jkl gives Ricci R_jl.
 		 * 
 		 * @param ind1 First index to contract (0, 1, 2, or 3)
@@ -232,7 +283,7 @@ namespace MML
 		 * @return Tensor2<N> - the contracted rank-2 result
 		 * @throws TensorIndexError if indices out of range or equal
 		 */
-		virtual Tensor2<N> Contract(int ind1, int ind2) const = 0;
+		virtual Tensor2<N> contract(int ind1, int ind2) const = 0;
 
 		/**
 		 * @brief Apply tensor as a multilinear form to four vectors.
@@ -262,16 +313,32 @@ namespace MML
 	class ITensor5
 	{
 	public:
+		/// @deprecated Use numContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numContravar()")]]
+		int NumContravar() const { return numContravar(); }
+		/// @deprecated Use numCovar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use numCovar()")]]
+		int NumCovar() const { return numCovar(); }
+		/// @deprecated Use isContravar() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use isContravar()")]]
+		bool IsContravar(int index) const { return isContravar(index); }
+		/// @deprecated Use contract() (CONTRACT_POLICY §11: interface vocabulary is lowerCamel). Non-virtual
+		/// forwarder for callers; implementers override the lowerCamel name.
+		[[deprecated("use contract()")]]
+		Tensor3<N> Contract(int ind1, int ind2) const { return contract(ind1, ind2); }
 		virtual ~ITensor5() = default;
 
-		virtual int   NumContravar() const = 0;
-		virtual int   NumCovar() const = 0;
+		virtual int   numContravar() const = 0;
+		virtual int   numCovar() const = 0;
 
 		/** @brief Check if the index at position `index` is contravariant (upper). */
-		virtual bool  IsContravar(int index) const = 0;
+		virtual bool  isContravar(int index) const = 0;
 
 		/** @brief Check if the index at position `index` is covariant (lower). */
-		bool IsCovar(int index) const { return !IsContravar(index); }
+		bool IsCovar(int index) const { return !isContravar(index); }
 
 		/**
 		 * @brief Access tensor component.
@@ -288,6 +355,7 @@ namespace MML
 		 * @brief Contract two indices, producing a rank-3 tensor.
 		 * 
 		 * Sums over the contracted index: result_{abc} = sum_s T_{...s...s...}
+		 * The contracted slots must have opposite variance.
 		 * Contraction reduces rank by 2, so rank-5 becomes rank-3.
 		 * 
 		 * @param ind1 First index to contract (0-4)
@@ -295,7 +363,7 @@ namespace MML
 		 * @return Tensor3<N> - the contracted rank-3 result
 		 * @throws TensorIndexError if indices out of range or equal
 		 */
-		virtual Tensor3<N> Contract(int ind1, int ind2) const = 0;
+		virtual Tensor3<N> contract(int ind1, int ind2) const = 0;
 
 		/**
 		 * @brief Apply tensor as a multilinear form to five vectors.
@@ -316,5 +384,3 @@ namespace MML
 	};
 }
 #endif
-
-

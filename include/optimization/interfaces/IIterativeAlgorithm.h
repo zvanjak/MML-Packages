@@ -2,13 +2,12 @@
 #define MML_OPTIMIZATION_IITERATIVE_ALGORITHM_H
 
 #include "OptimizationState.h"
+#include "MultiObjective.h"
 
 #include <span>
 #include <string>
 
 namespace MML::Optimization {
-
-class ObjectivePoint;
 
 enum class IterativeRunStatus {
 	Uninitialized,

@@ -13,6 +13,7 @@
 #if !defined MML_FOURIER_SERIES_H
 #define MML_FOURIER_SERIES_H
 
+#include <mml/MMLExceptions.h>
 #include "mml/mml_export.h"
 
 #include "MMLBase.h"
@@ -79,6 +80,8 @@ namespace MML::Fourier
 
 		// Construct from function by computing Fourier coefficients
 		// Uses adaptive quadrature for coefficient computation
+		/// Coefficients use adaptive Gauss-Kronrod with eps as absolute and relative integration tolerance.
+		/// Failure to meet the requested tolerance propagates as an integration error.
 		FourierSeries(const IRealFunction& func, Real L, int N, Real eps = 1e-10);
 
 		///////////////////////////////////////////////////////////////////////////////////////////

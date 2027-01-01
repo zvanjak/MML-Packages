@@ -16,7 +16,7 @@
 #include "MMLBase.h"
 #include "base/Vector/Vector.h"
 #include "base/Matrix/Matrix.h"
-#include <mml/algorithms/Optimization/LinearProgramming.h>
+#include <mml_ext/algorithms/Optimization/LinearProgramming.h>
 #endif
 
 #include <iostream>
@@ -28,7 +28,7 @@ using namespace MML::Optimization;
 ///////////////////////////////////////////////////////////////////////////////////////////
 // Helper function to print LP results
 ///////////////////////////////////////////////////////////////////////////////////////////
-void PrintLPResult(const std::string& name, const LPResult& result, int numVars)
+void PrintLPResult(const std::string& name, const LinearProgrammingResult& result, int numVars)
 {
     std::cout << "\n=== " << name << " ===" << std::endl;
     std::cout << "Status: " << result.statusMessage() << std::endl;
@@ -80,7 +80,7 @@ void Example_Simple2D_Minimization()
     lp.AddConstraint({1.0, 1.0}, LPConstraintType::GreaterEqual, 4.0);
     lp.AddConstraint({2.0, 1.0}, LPConstraintType::GreaterEqual, 5.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
 }
 
@@ -113,7 +113,7 @@ void Example_Simple2D_Maximization()
     lp.AddConstraint({1.0, 1.0}, LPConstraintType::LessEqual, 4.0);
     lp.AddConstraint({2.0, 1.0}, LPConstraintType::LessEqual, 5.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
 }
 
@@ -159,7 +159,7 @@ void Example_ResourceAllocation()
     lp.AddConstraint({6.0, 4.0}, LPConstraintType::LessEqual, 24.0, "Resource1");
     lp.AddConstraint({1.0, 2.0}, LPConstraintType::LessEqual, 6.0, "Resource2");
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
     
     if (result.IsOptimal()) {
@@ -201,7 +201,7 @@ void Example_ProductionPlanning()
     lp.AddConstraint({1.0, 1.0, 1.0}, LPConstraintType::LessEqual, 50.0, "Machine");
     lp.AddConstraint({1.0, 2.0, 3.0}, LPConstraintType::LessEqual, 80.0, "Material");
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 3);
 }
 
@@ -237,7 +237,7 @@ void Example_EqualityConstraint()
     lp.AddConstraint({1.0, 1.0}, LPConstraintType::Equal, 5.0);
     lp.AddConstraint({1.0, 2.0}, LPConstraintType::LessEqual, 8.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
     
     if (result.IsOptimal()) {
@@ -276,7 +276,7 @@ void Example_GreaterEqualConstraint()
     lp.AddConstraint({1.0, 1.0}, LPConstraintType::GreaterEqual, 3.0);
     lp.AddConstraint({2.0, 1.0}, LPConstraintType::LessEqual, 10.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
 }
 
@@ -311,7 +311,7 @@ void Example_MixedConstraints()
     lp.AddConstraint({1.0, -1.0}, LPConstraintType::LessEqual, 2.0);
     lp.AddConstraint({0.0, 1.0}, LPConstraintType::GreaterEqual, 1.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
 }
 
@@ -353,7 +353,7 @@ void Example_MatrixConstruction()
     // Construct LP (default all <= constraints)
     LinearProgram lp(c, A, b);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result (negated for max)", result, 2);
     
     std::cout << "Actual maximum = " << -result.objectiveValue << std::endl;
@@ -386,7 +386,7 @@ void Example_UnboundedProblem()
     lp.SetObjective({1.0, 1.0}, LPObjective::Maximize);
     lp.AddConstraint({1.0, -1.0}, LPConstraintType::LessEqual, 1.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
 }
 
@@ -420,7 +420,7 @@ void Example_InfeasibleProblem()
     lp.AddConstraint({1.0, 1.0}, LPConstraintType::LessEqual, 1.0);
     lp.AddConstraint({1.0, 1.0}, LPConstraintType::GreaterEqual, 3.0);
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     PrintLPResult("Result", result, 2);
 }
 
@@ -456,7 +456,7 @@ void Example_DualProblem()
     primal.AddConstraint({1.0, 1.0}, LPConstraintType::LessEqual, 4.0);
     primal.AddConstraint({2.0, 1.0}, LPConstraintType::LessEqual, 5.0);
     
-    LPResult primalResult = SolveLP(primal);
+    LinearProgrammingResult primalResult = SolveLP(primal);
     PrintLPResult("Primal Result", primalResult, 2);
     
     // Construct dual
@@ -465,7 +465,7 @@ void Example_DualProblem()
     std::cout << "\nDual problem (constructed automatically):" << std::endl;
     std::cout << dual.ToString() << std::endl;
     
-    LPResult dualResult = SolveLP(dual);
+    LinearProgrammingResult dualResult = SolveLP(dual);
     PrintLPResult("Dual Result", dualResult, 2);
     
     std::cout << "\nStrong Duality Theorem:" << std::endl;
@@ -494,7 +494,7 @@ void Example_SolutionAnalysis()
     lp.AddConstraint({6.0, 4.0}, LPConstraintType::LessEqual, 24.0, "Resource1");
     lp.AddConstraint({1.0, 2.0}, LPConstraintType::LessEqual, 6.0, "Resource2");
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     
     std::cout << std::fixed << std::setprecision(4);
     std::cout << "Problem: max 5x1 + 4x2  s.t. 6x1+4x2<=24, x1+2x2<=6" << std::endl;
@@ -607,7 +607,7 @@ void Example_LargeManufacturing()
     std::cout << "       P1, P2, P3, P4, P5 >= 0" << std::endl;
     std::cout << std::endl;
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "=== SOLUTION ===" << std::endl;
@@ -764,7 +764,7 @@ void Example_NETLIBInspired_ProductionNetwork()
     std::cout << "  14-15: Minimum plant utilization (>=)" << std::endl;
     std::cout << std::endl;
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     
     std::cout << "=== SOLUTION ===" << std::endl;
     std::cout << "Status: " << result.statusMessage() << std::endl;
@@ -987,7 +987,7 @@ void Example_MultiPeriodProduction()
     std::cout << "  26 total constraints (some are =, some are <=)" << std::endl;
     std::cout << std::endl;
     
-    LPResult result = SolveLP(lp);
+    LinearProgrammingResult result = SolveLP(lp);
     
     std::cout << "=== SOLUTION ===" << std::endl;
     std::cout << "Status: " << result.statusMessage() << std::endl;

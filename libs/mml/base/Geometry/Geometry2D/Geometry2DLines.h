@@ -18,15 +18,16 @@
 #include <mml/MMLBase.h>
 #include <mml/base/Vector/VectorTypes2D.h>
 #include <mml/base/Geometry/Geometry.h>
+#include <mml/base/Geometry/GeometryBase/GeometryArithmetic.h>
 
 namespace MML
 {
 	/// @brief Helper function for floating-point comparisons with tolerance
 	/// @param a First value
 	/// @param b Second value
-	/// @param eps Tolerance (default: GEOMETRY_EPSILON)
+	/// @param eps Tolerance (default: Precision::GeometryEpsilon)
 	/// @return True if |a - b| < eps
-	inline bool AreEqual(Real a, Real b, Real eps = Constants::GEOMETRY_EPSILON) {
+	inline bool AreEqual(Real a, Real b, Real eps = Precision::GeometryEpsilon) {
 		return std::abs(a - b) < eps;
 	}
 
@@ -104,7 +105,7 @@ namespace MML
 		Line2D(const Point2Cartesian& pnt, const Vector2Cartesian& dir)
 		{
 			_point = pnt;
-			_direction = dir.GetAsUnitVector();
+			_direction = dir.Normalized();
 		}
 
 		/// @brief Constructs a line through two points
@@ -114,7 +115,7 @@ namespace MML
 		{
 			Vector2Cartesian dir(a, b);
 			_point = a;
-			_direction = dir.GetAsUnitVector();
+			_direction = dir.Normalized();
 		}
 
 		/// @brief Gets the start point (const version)
@@ -279,8 +280,8 @@ namespace MML
 		/// @brief Gets the midpoint of the segment
 		Point2Cartesian Midpoint() const
 		{
-			return Point2Cartesian((_point1.X() + _point2.X()) / 2.0,
-			                      (_point1.Y() + _point2.Y()) / 2.0);
+			return Point2Cartesian((_point1.X() + _point2.X()) / MML::Real(2.0),
+			                      (_point1.Y() + _point2.Y()) / MML::Real(2.0));
 		}
 
 		/// @brief Calculates the distance from a point to the segment
@@ -288,99 +289,130 @@ namespace MML
 		/// @return Shortest distance from p to any point on the segment
 		Real DistanceToPoint(const Point2Cartesian& p) const
 		{
-			Vector2Cartesian v(_point1, _point2);
-			Vector2Cartesian w(_point1, p);
-			
-			Real lenSq = v.NormL2() * v.NormL2();
-			if (lenSq < Constants::GEOMETRY_EPSILON)
-				return _point1.Dist(p); // Degenerate segment
-			
-			// Project w onto v
-			Real t = (w.X() * v.X() + w.Y() * v.Y()) / lenSq;
-			t = std::clamp(t, REAL(0.0), REAL(1.0)); // Clamp to segment
-			
-			Point2Cartesian projection = _point1 + v * t;
-			return p.Dist(projection);
+			const auto projection = ClosestPoint(p);
+			const Real distance = std::hypot(p.X() - projection.X(), p.Y() - projection.Y());
+			if (!std::isfinite(distance))
+				throw GeometryError("SegmentLine2D::DistanceToPoint - distance is not representable");
+			return distance;
 		}
 
 		/// @brief Finds the closest point on the segment to a given point
 		/// @param p The point
 		/// @return Point on segment closest to p
+		/// @details Only identical endpoints define a degenerate segment.
+		/// @throws GeometryError if coordinates or required differences are nonfinite
 		Point2Cartesian ClosestPoint(const Point2Cartesian& p) const
 		{
-			Vector2Cartesian v(_point1, _point2);
-			Vector2Cartesian w(_point1, p);
-			
-			Real lenSq = v.NormL2() * v.NormL2();
-			if (lenSq < Constants::GEOMETRY_EPSILON)
-				return _point1; // Degenerate segment
-			
-			Real t = (w.X() * v.X() + w.Y() * v.Y()) / lenSq;
-			t = std::clamp(t, REAL(0.0), REAL(1.0));
-			
+			const Vector2Cartesian v(_point1, _point2), w(_point1, p);
+			if (!std::isfinite(v.X()) || !std::isfinite(v.Y()) || !std::isfinite(w.X()) || !std::isfinite(w.Y()))
+				throw GeometryError("SegmentLine2D::ClosestPoint - finite coordinates and differences required");
+			const Real scale = std::max(std::abs(v.X()), std::abs(v.Y()));
+			if (scale == 0)
+				return _point1;
+
+			// Scale before squaring; weight before summing to retain tiny and large segments.
+			const Real x = v.X() / scale, y = v.Y() / scale;
+			const Real denominator = x * x + y * y;
+			Real t = (w.X() * (x / denominator) + w.Y() * (y / denominator)) / scale;
+			if (std::isnan(t))
+				throw GeometryError("SegmentLine2D::ClosestPoint - projection is not representable");
+			t = std::clamp(t, static_cast<MML::Real>(0.0), static_cast<MML::Real>(1.0));
+			if (t == 0) return _point1;
+			if (t == 1) return _point2;
 			return _point1 + v * t;
 		}
 
 	private:
 		/// @brief Cross product of vectors OA and OB (internal helper)
-		static Real Cross(const Point2Cartesian& O, const Point2Cartesian& A, const Point2Cartesian& B) {
-			return (A.X() - O.X()) * (B.Y() - O.Y()) - (A.Y() - O.Y()) * (B.X() - O.X());
+		static detail::GeometryBinary Cross(const Point2Cartesian& O, const Point2Cartesian& A, const Point2Cartesian& B) {
+			using Binary = detail::GeometryBinary;
+			return Binary::DifferenceOfProducts(Binary::Difference(A.X(), O.X()), Binary::Difference(B.Y(), O.Y()),
+				Binary::Difference(A.Y(), O.Y()), Binary::Difference(B.X(), O.X()));
+		}
+
+		/// @brief Largest coordinate difference between the end points
+		Real Extent() const {
+			return std::max(std::abs(_point2.X() - _point1.X()), std::abs(_point2.Y() - _point1.Y()));
 		}
 
 		/// @brief Check if point q lies on segment pr (assuming collinearity)
-		static bool OnSegment(const Point2Cartesian& p, const Point2Cartesian& q, const Point2Cartesian& r) {
-			return q.X() <= std::max(p.X(), r.X()) + Constants::GEOMETRY_EPSILON && 
-			       q.X() >= std::min(p.X(), r.X()) - Constants::GEOMETRY_EPSILON &&
-			       q.Y() <= std::max(p.Y(), r.Y()) + Constants::GEOMETRY_EPSILON && 
-			       q.Y() >= std::min(p.Y(), r.Y()) - Constants::GEOMETRY_EPSILON;
+		static bool OnSegment(const Point2Cartesian& p, const Point2Cartesian& q, const Point2Cartesian& r, Real tolerance) {
+			return q.X() <= std::max(p.X(), r.X()) + tolerance &&
+			       q.X() >= std::min(p.X(), r.X()) - tolerance &&
+			       q.Y() <= std::max(p.Y(), r.Y()) + tolerance &&
+			       q.Y() >= std::min(p.Y(), r.Y()) - tolerance;
 		}
 
 	public:
 		/// @brief Computes full intersection information with another segment
 		/// @param other The other segment
 		/// @return SegmentIntersection with type, point, or overlap endpoints
-		/// @details Handles all cases: crossing, endpoint touching, collinear, overlapping
+		/// @details Handles all cases: crossing, endpoint touching, collinear, overlapping.
+		///          The tolerance for touching is Precision::GeometryEpsilon, and proportionally
+		///          smaller for segments shorter than 1.
+		/// @throws GeometryError if coordinates are nonfinite
 		SegmentIntersection Intersection(const SegmentLine2D& other) const
 		{
 			SegmentIntersection result;
-			constexpr Real EPSILON = Constants::GEOMETRY_EPSILON;
+			constexpr Real EPSILON = Precision::GeometryEpsilon;
 
 			const Point2Cartesian& p1 = _point1;
 			const Point2Cartesian& q1 = _point2;
 			const Point2Cartesian& p2 = other._point1;
 			const Point2Cartesian& q2 = other._point2;
 
-			Real d1 = Cross(p2, q2, p1);
-			Real d2 = Cross(p2, q2, q1);
-			Real d3 = Cross(p1, q1, p2);
-			Real d4 = Cross(p1, q1, q2);
+			const bool firstIsPoint = p1.X() == q1.X() && p1.Y() == q1.Y();
+			const bool secondIsPoint = p2.X() == q2.X() && p2.Y() == q2.Y();
+			if (firstIsPoint || secondIsPoint) {
+				const auto& point = firstIsPoint ? p1 : p2;
+				const auto& segment = firstIsPoint ? other : *this;
+				const Real tolerance = firstIsPoint && secondIsPoint ? EPSILON
+					: EPSILON * std::min(Real(1), segment.Extent());
+				if (segment.DistanceToPoint(point) <= tolerance) {
+					result.type = SegmentIntersectionType::Point;
+					result.point = point;
+				}
+				return result;
+			}
+
+			const auto d1 = Cross(p2, q2, p1);
+			const auto d2 = Cross(p2, q2, q1);
+			const auto d3 = Cross(p1, q1, p2);
+			const auto d4 = Cross(p1, q1, q2);
+
+			// Cross products have the size of an area, so they are zero relative to that of the segments
+			const Real extent1 = Extent(), extent2 = other.Extent();
+			const auto area = detail::GeometryBinary::Product(
+				detail::GeometryBinary(extent1), detail::GeometryBinary(extent2));
+			const auto isZero = [&](const detail::GeometryBinary& cross) {
+				return std::abs(cross.Value()) <= EPSILON
+					&& std::abs(detail::GeometryBinary::Quotient(cross, area).Value()) <= EPSILON;
+			};
+			const bool zero1 = isZero(d1), zero2 = isZero(d2), zero3 = isZero(d3), zero4 = isZero(d4);
+			const Real tolerance = EPSILON * std::min(Real(1), std::max(extent1, extent2));
+
+			const auto setCrossing = [&] {
+				const auto t = detail::GeometryBinary::Quotient(d1,
+					detail::GeometryBinary::DifferenceOfProducts(d1, detail::GeometryBinary(1), d2, detail::GeometryBinary(1)));
+				result.type = SegmentIntersectionType::Point;
+				result.point = Point2Cartesian(p1.X() + t.Value() * (q1.X() - p1.X()), p1.Y() + t.Value() * (q1.Y() - p1.Y()));
+			};
 
 			// General case: segments cross
-			if (((d1 > EPSILON && d2 < -EPSILON) || (d1 < -EPSILON && d2 > EPSILON)) &&
-				((d3 > EPSILON && d4 < -EPSILON) || (d3 < -EPSILON && d4 > EPSILON))) {
-				Real dx1 = q1.X() - p1.X();
-				Real dy1 = q1.Y() - p1.Y();
-				Real dx2 = q2.X() - p2.X();
-				Real dy2 = q2.Y() - p2.Y();
-				Real dx12 = p2.X() - p1.X();
-				Real dy12 = p2.Y() - p1.Y();
-
-				Real denom = dx1 * dy2 - dy1 * dx2;
-				Real t = (dx12 * dy2 - dy12 * dx2) / denom;
-
-				result.type = SegmentIntersectionType::Point;
-				result.point = Point2Cartesian(p1.X() + t * dx1, p1.Y() + t * dy1);
+			if (!zero1 && !zero2 && !zero3 && !zero4 &&
+				(d1.fraction > 0) != (d2.fraction > 0) && (d3.fraction > 0) != (d4.fraction > 0)) {
+				setCrossing();
 				return result;
 			}
 
 			// Check for collinearity
-			bool collinear = (std::abs(d1) <= EPSILON && std::abs(d2) <= EPSILON);
+			bool collinear = zero1 && zero2;
 
 			if (collinear) {
-				bool p2_on_seg1 = OnSegment(p1, p2, q1);
-				bool q2_on_seg1 = OnSegment(p1, q2, q1);
-				bool p1_on_seg2 = OnSegment(p2, p1, q2);
-				bool q1_on_seg2 = OnSegment(p2, q1, q2);
+				bool p2_on_seg1 = OnSegment(p1, p2, q1, tolerance);
+				bool q2_on_seg1 = OnSegment(p1, q2, q1, tolerance);
+				bool p1_on_seg2 = OnSegment(p2, p1, q2, tolerance);
+				bool q1_on_seg2 = OnSegment(p2, q1, q2, tolerance);
 
 				if (p2_on_seg1 || q2_on_seg1 || p1_on_seg2 || q1_on_seg2) {
 					std::vector<Point2Cartesian> candidates;
@@ -391,20 +423,16 @@ namespace MML
 
 					if (candidates.size() >= 2) {
 						std::sort(candidates.begin(), candidates.end(), 
-							[&p1, &q1, EPSILON](const Point2Cartesian& a, const Point2Cartesian& b) {
-								Real ta = (std::abs(q1.X() - p1.X()) > EPSILON) 
-									? (a.X() - p1.X()) / (q1.X() - p1.X())
-									: (a.Y() - p1.Y()) / (q1.Y() - p1.Y());
-								Real tb = (std::abs(q1.X() - p1.X()) > EPSILON) 
-									? (b.X() - p1.X()) / (q1.X() - p1.X())
-									: (b.Y() - p1.Y()) / (q1.Y() - p1.Y());
-								return ta < tb;
+							[&p1, &q1](const Point2Cartesian& a, const Point2Cartesian& b) {
+								if (std::abs(q1.X() - p1.X()) >= std::abs(q1.Y() - p1.Y()))
+									return q1.X() > p1.X() ? a.X() < b.X() : a.X() > b.X();
+								return q1.Y() > p1.Y() ? a.Y() < b.Y() : a.Y() > b.Y();
 							});
 
 						result.overlapStart = candidates.front();
 						result.overlapEnd = candidates.back();
 
-						if (result.overlapStart.Dist(result.overlapEnd) < EPSILON) {
+						if (result.overlapStart.Dist(result.overlapEnd) <= EPSILON * std::min(Real(1), std::min(extent1, extent2))) {
 							result.type = SegmentIntersectionType::Point;
 							result.point = result.overlapStart;
 						} else {
@@ -418,22 +446,22 @@ namespace MML
 			}
 
 			// Check for endpoint touches
-			if (std::abs(d1) <= EPSILON && OnSegment(p2, p1, q2)) {
+			if (zero1 && OnSegment(p2, p1, q2, tolerance)) {
 				result.type = SegmentIntersectionType::Point;
 				result.point = p1;
 				return result;
 			}
-			if (std::abs(d2) <= EPSILON && OnSegment(p2, q1, q2)) {
+			if (zero2 && OnSegment(p2, q1, q2, tolerance)) {
 				result.type = SegmentIntersectionType::Point;
 				result.point = q1;
 				return result;
 			}
-			if (std::abs(d3) <= EPSILON && OnSegment(p1, p2, q1)) {
+			if (zero3 && OnSegment(p1, p2, q1, tolerance)) {
 				result.type = SegmentIntersectionType::Point;
 				result.point = p2;
 				return result;
 			}
-			if (std::abs(d4) <= EPSILON && OnSegment(p1, q2, q1)) {
+			if (zero4 && OnSegment(p1, q2, q1, tolerance)) {
 				result.type = SegmentIntersectionType::Point;
 				result.point = q2;
 				return result;

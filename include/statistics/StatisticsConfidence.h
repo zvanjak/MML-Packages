@@ -10,6 +10,7 @@
 #if !defined MML_CONFIDENCE_INTERVALS_H
 #define MML_CONFIDENCE_INTERVALS_H
 
+#include <mml/MMLExceptions.h>
 #include <mml/algorithms/Statistics.h>
 #include <mml/algorithms/Statistics/StatisticsBase.h>
 #include <mml/algorithms/Statistics/Distributions.h>
@@ -106,6 +107,8 @@ namespace MML {
 		/******************************************************************************/
 
 		/// Detailed variant of ConfidenceIntervalMean
+		/// Non-finite computed outputs report NumericalInstability when check_finite
+		/// is enabled; disabling it retains IEEE propagation without relaxing size checks.
 		MML_STATISTICS_API ConfidenceIntervalDetailedResult ConfidenceIntervalMeanDetailed(
 			const Vector<Real>& sample,
 			Real confidenceLevel = 0.95,

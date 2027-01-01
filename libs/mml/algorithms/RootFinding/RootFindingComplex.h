@@ -25,6 +25,9 @@
 #include <mml/interfaces/IComplexFunction.h>
 #include <mml/core/Derivation/DerivationComplex.h>
 
+#include <algorithm>
+#include <cmath>
+
 namespace MML {
 	namespace RootFinding {
 
@@ -42,7 +45,7 @@ namespace MML {
 			/// Function value at root: f(root), should be near zero if converged
 			Complex function_value = Complex(0.0, 0.0);
 
-			/// Number of iterations actually used
+			/// Iteration attempts; zero when the initial current estimate is accepted
 			int iterations_used = 0;
 
 			/// True if algorithm converged within tolerance and iteration limits
@@ -64,6 +67,23 @@ namespace MML {
 			double elapsed_time_ms = 0.0;
 		};
 
+		namespace Detail {
+			inline ComplexRootFindingResult FinishComplexRootResult(
+				ComplexRootFindingResult result, const AlgorithmTimer& timer,
+				Complex root, Complex functionValue, AlgorithmStatus status,
+				const std::string& message = {})
+			{
+				result.root = root;
+				result.function_value = functionValue;
+				result.achieved_tolerance = IsFiniteValue(functionValue) ? std::abs(functionValue) : NoEstimate;
+				result.status = status;
+				result.converged = status == AlgorithmStatus::Success;
+				result.error_message = message;
+				result.elapsed_time_ms = timer.elapsed_ms();
+				return result;
+			}
+		}
+
 		/*********************************************************************/
 		/*****           Complex Newton-Raphson Method                   *****/
 		/*********************************************************************/
@@ -83,9 +103,9 @@ namespace MML {
 		/// @param func        Complex function f:C→C
 		/// @param z0          Initial guess
 		/// @param tolerance   Convergence tolerance on |f(z)|  
-		/// @param max_iterations Maximum iterations (default: 100)
+		/// @param max_iterations Maximum refinement attempts; 0 only checks the initial guess
 		/// @return ComplexRootFindingResult with root and diagnostics
-		static ComplexRootFindingResult FindRootNewtonComplex(
+		static inline ComplexRootFindingResult FindRootNewtonComplex(
 			const IComplexFunction& func,
 			Complex z0,
 			Real tolerance = Precision::ComplexRootFindingTolerance,
@@ -95,74 +115,46 @@ namespace MML {
 			result.algorithm_name = "NewtonComplex";
 			AlgorithmTimer timer;
 
+			if (!IsFiniteValue(z0) || !std::isfinite(tolerance) || tolerance <= 0.0 || max_iterations < 0)
+				return Detail::FinishComplexRootResult(result, timer, z0, Complex(NoEstimate, NoEstimate),
+					AlgorithmStatus::InvalidInput, "Invalid initial guess, tolerance or iteration limit in NewtonComplex");
+
 			Complex z = z0;
+			Complex fz = func(z);
 
-			for (int j = 0; j < max_iterations; j++)
+			for (int j = 0; ; j++)
 			{
-				Complex fz = func(z);
-				Real abs_fz = std::abs(fz);
+				result.iterations_used = j;
+				if (!IsFiniteValue(fz))
+					return Detail::FinishComplexRootResult(result, timer, z, fz,
+						AlgorithmStatus::NumericalInstability, "Non-finite function value in NewtonComplex");
 
-				// Check convergence
-				if (abs_fz < tolerance)
-				{
-					result.root = z;
-					result.function_value = fz;
-					result.iterations_used = j + 1;
-					result.converged = true;
-					result.achieved_tolerance = abs_fz;
-					result.status = AlgorithmStatus::Success;
-					result.elapsed_time_ms = timer.elapsed_ms();
-					return result;
-				}
+				if (std::abs(fz) < tolerance)
+					return Detail::FinishComplexRootResult(result, timer, z, fz, AlgorithmStatus::Success);
+				if (j == max_iterations)
+					return Detail::FinishComplexRootResult(result, timer, z, fz,
+						AlgorithmStatus::MaxIterationsExceeded, "NewtonComplex: max iterations ("
+						+ std::to_string(max_iterations) + ") exceeded, |f(z)| = " + std::to_string(std::abs(fz)));
 
-				// Compute derivative numerically
+				result.iterations_used = j + 1;
 				Complex dfz = Derivation::NDer4Complex(func, z);
 
-				// Check for near-zero derivative
-				Real abs_df = std::abs(dfz);
-				if (abs_df < std::sqrt(Constants::Eps))
-				{
-					result.root = z;
-					result.function_value = fz;
-					result.iterations_used = j + 1;
-					result.converged = false;
-					result.achieved_tolerance = abs_fz;
-					result.status = AlgorithmStatus::NumericalInstability;
-					result.error_message = "Near-zero derivative in NewtonComplex (possible saddle point or multiple root)";
-					result.elapsed_time_ms = timer.elapsed_ms();
-					return result;
-				}
+				// A slope that changes f over the stencil by less than its rounding error is only noise.
+				// The comparison is relative to f: a slope that is small because f is small is a good one.
+				const Real stencilStep = Derivation::Detail::ScaleStepComplex(Derivation::NDer4_h, z);
+				if (!IsFiniteValue(dfz) || std::abs(dfz) * stencilStep <= Constants::Eps * std::abs(fz))
+					return Detail::FinishComplexRootResult(result, timer, z, fz,
+						AlgorithmStatus::NumericalInstability, "Non-finite or near-zero derivative in NewtonComplex");
 
-				// Newton step
 				Complex dz = fz / dfz;
-				z -= dz;
+				Complex next = z - dz;
 
-				// Check for non-finite result
-				if (!std::isfinite(z.real()) || !std::isfinite(z.imag()))
-				{
-					result.root = z;
-					result.function_value = fz;
-					result.iterations_used = j + 1;
-					result.converged = false;
-					result.status = AlgorithmStatus::NumericalInstability;
-					result.error_message = "Non-finite iterate in NewtonComplex";
-					result.elapsed_time_ms = timer.elapsed_ms();
-					return result;
-				}
+				if (!IsFiniteValue(next))
+					return Detail::FinishComplexRootResult(result, timer, z, fz,
+						AlgorithmStatus::NumericalInstability, "Non-finite iterate in NewtonComplex");
+				z = next;
+				fz = func(z);
 			}
-
-			// Maximum iterations exceeded
-			Complex fz = func(z);
-			result.root = z;
-			result.function_value = fz;
-			result.iterations_used = max_iterations;
-			result.converged = false;
-			result.achieved_tolerance = std::abs(fz);
-			result.status = AlgorithmStatus::MaxIterationsExceeded;
-			result.error_message = "NewtonComplex: max iterations (" + std::to_string(max_iterations)
-			                     + ") exceeded, |f(z)| = " + std::to_string(std::abs(fz));
-			result.elapsed_time_ms = timer.elapsed_ms();
-			return result;
 		}
 
 		/*********************************************************************/
@@ -199,9 +191,9 @@ namespace MML {
 		/// @param z1             Second initial point
 		/// @param z2             Third initial point (closest to expected root)
 		/// @param tolerance      Convergence tolerance on |f(z)|
-		/// @param max_iterations Maximum iterations (default: 100)
+		/// @param max_iterations Maximum refinement attempts; 0 only checks the current point z2
 		/// @return ComplexRootFindingResult with root and diagnostics
-		static ComplexRootFindingResult FindRootMuller(
+		static inline ComplexRootFindingResult FindRootMuller(
 			const IComplexFunction& func,
 			Complex z0,
 			Complex z1,
@@ -213,36 +205,57 @@ namespace MML {
 			result.algorithm_name = "Muller";
 			AlgorithmTimer timer;
 
+			if (!IsFiniteValue(z0) || !IsFiniteValue(z1) || !IsFiniteValue(z2)
+				|| !std::isfinite(tolerance) || tolerance <= 0.0 || max_iterations < 0)
+				return Detail::FinishComplexRootResult(result, timer, z2, Complex(NoEstimate, NoEstimate),
+					AlgorithmStatus::InvalidInput, "Invalid starting points, tolerance or iteration limit in Muller");
+
 			Complex f0 = func(z0);
 			Complex f1 = func(z1);
 			Complex f2 = func(z2);
+			if (!IsFiniteValue(f0))
+				return Detail::FinishComplexRootResult(result, timer, z0, f0,
+					AlgorithmStatus::NumericalInstability, "Non-finite initial function value in Muller");
+			if (!IsFiniteValue(f1))
+				return Detail::FinishComplexRootResult(result, timer, z1, f1,
+					AlgorithmStatus::NumericalInstability, "Non-finite initial function value in Muller");
 
-			for (int j = 0; j < max_iterations; j++)
+			for (int j = 0; ; j++)
 			{
-				// Check convergence on the most recent point
-				Real abs_f2 = std::abs(f2);
-				if (abs_f2 < tolerance)
-				{
-					result.root = z2;
-					result.function_value = f2;
-					result.iterations_used = j + 1;
-					result.converged = true;
-					result.achieved_tolerance = abs_f2;
-					result.status = AlgorithmStatus::Success;
-					result.elapsed_time_ms = timer.elapsed_ms();
-					return result;
-				}
+				result.iterations_used = j;
+				if (!IsFiniteValue(f2))
+					return Detail::FinishComplexRootResult(result, timer, z2, f2,
+						AlgorithmStatus::NumericalInstability, "Non-finite function value in Muller");
+				if (std::abs(f2) < tolerance)
+					return Detail::FinishComplexRootResult(result, timer, z2, f2, AlgorithmStatus::Success);
+				if (j == max_iterations)
+					return Detail::FinishComplexRootResult(result, timer, z2, f2,
+						AlgorithmStatus::MaxIterationsExceeded, "Muller: max iterations ("
+						+ std::to_string(max_iterations) + ") exceeded, |f(z)| = " + std::to_string(std::abs(f2)));
+
+				result.iterations_used = j + 1;
+				if (z1 == z0)
+					return Detail::FinishComplexRootResult(result, timer, z2, f2,
+						AlgorithmStatus::Stalled, "Muller: repeated interpolation points");
+
+				// The step does not depend on the size of f, so scale the values to about 1 with a power of two:
+				// their products cannot overflow or underflow for functions with very large or small values.
+				Real largest = 0;
+				for (Complex value : {f0, f1, f2})
+					largest = std::max({largest, std::abs(value.real()), std::abs(value.imag())});
+				const Real scale = std::scalbn(Real(1), std::ilogb(largest));
+				const Complex g0 = f0 / scale, g1 = f1 / scale, g2 = f2 / scale;
 
 				// Divided differences for quadratic interpolation
 				Complex q = (z2 - z1) / (z1 - z0);
-				Complex A = q * f2 - q * (REAL(1.0) + q) * f1 + q * q * f0;
-				Complex B = (REAL(2.0) * q + REAL(1.0)) * f2
-				          - (REAL(1.0) + q) * (REAL(1.0) + q) * f1
-				          + q * q * f0;
-				Complex C = (REAL(1.0) + q) * f2;
+				Complex A = q * g2 - q * (static_cast<MML::Real>(1.0) + q) * g1 + q * q * g0;
+				Complex B = (static_cast<MML::Real>(2.0) * q + static_cast<MML::Real>(1.0)) * g2
+				          - (static_cast<MML::Real>(1.0) + q) * (static_cast<MML::Real>(1.0) + q) * g1
+				          + q * q * g0;
+				Complex C = (static_cast<MML::Real>(1.0) + q) * g2;
 
 				// Discriminant
-				Complex disc = B * B - REAL(4.0) * A * C;
+				Complex disc = B * B - static_cast<MML::Real>(4.0) * A * C;
 				Complex sqrt_disc = std::sqrt(disc);
 
 				// Choose denominator with larger magnitude for numerical stability
@@ -252,64 +265,43 @@ namespace MML {
 				              ? denom_plus : denom_minus;
 
 				// Check for degenerate denominator
-				if (std::abs(denom) < Constants::Eps)
-				{
-					result.root = z2;
-					result.function_value = f2;
-					result.iterations_used = j + 1;
-					result.converged = false;
-					result.achieved_tolerance = abs_f2;
-					result.status = AlgorithmStatus::Stalled;
-					result.error_message = "Muller: degenerate quadratic (zero denominator)";
-					result.elapsed_time_ms = timer.elapsed_ms();
-					return result;
-				}
+				if (!IsFiniteValue(denom))
+					return Detail::FinishComplexRootResult(result, timer, z2, f2,
+						AlgorithmStatus::NumericalInstability, "Muller: non-finite interpolation denominator");
+				// Three equal values have no slope. Otherwise the denominator only means nothing when it is as small
+				// as the rounding error of its terms, which can be far below 1 (a far start next to a close one).
+				const Real terms = std::abs(static_cast<MML::Real>(2.0) * q + static_cast<MML::Real>(1.0)) * std::abs(g2)
+				                 + std::norm(static_cast<MML::Real>(1.0) + q) * std::abs(g1) + std::norm(q) * std::abs(g0);
+				if ((f0 == f1 && f1 == f2) || std::abs(denom) <= Constants::Eps * terms)
+					return Detail::FinishComplexRootResult(result, timer, z2, f2,
+						AlgorithmStatus::Stalled, "Muller: degenerate quadratic (zero denominator)");
 
 				// New estimate
-				Complex z3 = z2 - (z2 - z1) * (REAL(2.0) * C / denom);
+				Complex z3 = z2 - (z2 - z1) * (static_cast<MML::Real>(2.0) * C / denom);
 
 				// Check for non-finite result
-				if (!std::isfinite(z3.real()) || !std::isfinite(z3.imag()))
-				{
-					result.root = z2;
-					result.function_value = f2;
-					result.iterations_used = j + 1;
-					result.converged = false;
-					result.status = AlgorithmStatus::NumericalInstability;
-					result.error_message = "Non-finite iterate in Muller";
-					result.elapsed_time_ms = timer.elapsed_ms();
-					return result;
-				}
+				if (!IsFiniteValue(z3))
+					return Detail::FinishComplexRootResult(result, timer, z2, f2,
+						AlgorithmStatus::NumericalInstability, "Non-finite iterate in Muller");
 
 				// Shift points: drop oldest, add newest
 				z0 = z1; f0 = f1;
 				z1 = z2; f1 = f2;
 				z2 = z3; f2 = func(z2);
 			}
-
-			// Maximum iterations exceeded
-			result.root = z2;
-			result.function_value = f2;
-			result.iterations_used = max_iterations;
-			result.converged = false;
-			result.achieved_tolerance = std::abs(f2);
-			result.status = AlgorithmStatus::MaxIterationsExceeded;
-			result.error_message = "Muller: max iterations (" + std::to_string(max_iterations)
-			                     + ") exceeded, |f(z)| = " + std::to_string(std::abs(f2));
-			result.elapsed_time_ms = timer.elapsed_ms();
-			return result;
 		}
 
 		/// @brief Convenience overload: Muller's method with evenly-spaced starting points.
 		/// @details Creates three starting points z0-h, z0, z0+h around initial guess z0.
-		///          The step h defaults to 0.5 to provide reasonable initial spacing.
-		static ComplexRootFindingResult FindRootMuller(
+		///          The step h is 0.5, or sqrt(epsilon) * |z0| if that is larger, so that the three
+		///          points stay well apart for a large z0.
+		static inline ComplexRootFindingResult FindRootMuller(
 			const IComplexFunction& func,
 			Complex z0,
 			Real tolerance = Precision::ComplexRootFindingTolerance,
 			int max_iterations = 100)
 		{
-			Real h = 0.5;
+			const Real h = std::max(Real(0.5), std::sqrt(Constants::Eps) * std::abs(z0));
 			return FindRootMuller(func, z0 - h, z0, z0 + h, tolerance, max_iterations);
 		}
 

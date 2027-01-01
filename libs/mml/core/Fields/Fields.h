@@ -52,41 +52,41 @@ namespace MML::Fields
 	/// @details Used for gravitational and Coulomb potentials: Φ(r) = -GM/r, Φ(r) = kQ/r
 	
 	/// @brief Cartesian inverse radial potential Φ = 1/|r|
-	static Real InverseRadialPotentialFieldCart(const VectorN<Real, 3>& x) { return 1.0 / x.NormL2(); }
+	static Real InverseRadialPotentialFieldCart(const VectorN<Real, 3>& x) { return MML::Real(1.0) / x.NormL2(); }
 	/// @brief Cartesian inverse radial potential with constant Φ = C/|r|
-	static Real InverseRadialPotentialFieldCart(Real constant, const VectorN<Real, 3>& x) { return constant / x.NormL2(); }
+	static inline Real InverseRadialPotentialFieldCart(Real constant, const VectorN<Real, 3>& x) { return constant / x.NormL2(); }
 	/// @brief Spherical inverse radial potential Φ = 1/r
-	static Real InverseRadialPotentialFieldSpher(const VectorN<Real, 3>& x) { return 1.0 / x[0]; }
+	static Real InverseRadialPotentialFieldSpher(const VectorN<Real, 3>& x) { return MML::Real(1.0) / x[0]; }
 	/// @brief Spherical inverse radial potential with constant Φ = C/r
-	static Real InverseRadialPotentialFieldSpher(Real constant, const VectorN<Real, 3>& x) { return constant / x[0]; }
+	static inline Real InverseRadialPotentialFieldSpher(Real constant, const VectorN<Real, 3>& x) { return constant / x[0]; }
 	/// @brief Cylindrical inverse radial potential Φ = 1/√(r²+z²)
-	static Real InverseRadialPotentialFieldCyl(const VectorN<Real, 3>& x) { return 1.0 / sqrt(x[0] * x[0] + x[2] * x[2]); }
+	static inline Real InverseRadialPotentialFieldCyl(const VectorN<Real, 3>& x) { return MML::Real(1.0) / sqrt(x[0] * x[0] + x[2] * x[2]); }
 	/// @brief Cylindrical inverse radial potential with constant Φ = C/√(r²+z²)
-	static Real InverseRadialPotentialFieldCyl(Real constant, const VectorN<Real, 3>& x) { return constant / sqrt(x[0] * x[0] + x[2] * x[2]); }
+	static inline Real InverseRadialPotentialFieldCyl(Real constant, const VectorN<Real, 3>& x) { return constant / sqrt(x[0] * x[0] + x[2] * x[2]); }
 
 	/// @brief Force field functions (F = -∇Φ for inverse square law)
-	/// @details F(r) ∝ r/|r|³, used for gravity and Coulomb force
+	/// @details F(r) = C·r/|r|³ belongs to the potential C/|r|; used for gravity and Coulomb force
 	
-	/// @brief Cartesian force field F = -r/|r|³
+	/// @brief Cartesian force field F = r/|r|³ = -∇(1/|r|)
 	/// @note Returns VectorN<Real,3> for VectorFunction<3> interface compatibility
 	static VectorN<Real, 3> InverseRadialPotentialForceFieldCart(const VectorN<Real, 3>& x)
 	{
-		return (-1) * x / std::pow((x).NormL2(), 3);
+		return x / POW3(x.NormL2());
 	}
-	/// @brief Cartesian force field with constant F = -C·r/|r|³
-	static VectorN<Real, 3> InverseRadialPotentialForceFieldCart(Real constant, const VectorN<Real, 3>& x)
+	/// @brief Cartesian force field with constant F = C·r/|r|³ = -∇(C/|r|): attractive for C < 0
+	static inline VectorN<Real, 3> InverseRadialPotentialForceFieldCart(Real constant, const VectorN<Real, 3>& x)
 	{
-		return -constant * x / std::pow((x).NormL2(), 3);
+		return constant * x / POW3(x.NormL2());
 	}
-	/// @brief Spherical force field F = (-1/r²)e_r
+	/// @brief Spherical force field F = (1/r²)e_r = -∇(1/r)
 	static VectorN<Real, 3> InverseRadialPotentialForceFieldSph(const VectorN<Real, 3>& x)
 	{
-		return VectorN<Real, 3>{-1 / (x[0] * x[0]), 0.0, 0.0};
+		return VectorN<Real, 3>{1 / (x[0] * x[0]), 0.0, 0.0};
 	}
-	/// @brief Spherical force field with constant F = (-C/r²)e_r
-	static VectorN<Real, 3> InverseRadialPotentialForceFieldSph(Real constant, const VectorN<Real, 3>& x)
+	/// @brief Spherical force field with constant F = (C/r²)e_r = -∇(C/r): attractive for C < 0
+	static inline VectorN<Real, 3> InverseRadialPotentialForceFieldSph(Real constant, const VectorN<Real, 3>& x)
 	{
-		return VectorN<Real, 3>{-constant / (x[0] * x[0]), 0.0, 0.0};
+		return VectorN<Real, 3>{constant / (x[0] * x[0]), 0.0, 0.0};
 	}
 
 	/// @brief Inverse radial scalar field in Cartesian coordinates
@@ -115,7 +115,8 @@ namespace MML::Fields
 	};
 
 	/// @brief Inverse radial force field in Cartesian coordinates
-	/// @details Represents gravitational or Coulomb force F(r) = C·r/|r|³
+	/// @details Represents gravitational or Coulomb force F(r) = C·r/|r|³, attractive for C < 0.
+	/// It is -∇ of InverseRadialFieldCart with the same constant (default -1).
 	class InverseRadialForceFieldCart : public IVectorFunction<3>
 	{
 	private:
@@ -127,7 +128,8 @@ namespace MML::Fields
 		VectorN<Real, 3> operator()(const VectorN<Real, 3>& x) const { return _constant * Fields::InverseRadialPotentialForceFieldCart(x); }
 	};
 	/// @brief Inverse radial force field in spherical coordinates
-	/// @details Represents gravitational or Coulomb force F(r) = (C/r²)e_r
+	/// @details Represents gravitational or Coulomb force F(r) = (C/r²)e_r, attractive for C < 0.
+	/// It is -∇ of InverseRadialFieldSpher with the same constant (default -1).
 	class InverseRadialForceFieldSpher : public IVectorFunction<3>
 	{
 	private:
@@ -202,7 +204,7 @@ namespace MML::Fields
 			if (r_sq < Singularity::DEFAULT_SINGULARITY_TOL * Singularity::DEFAULT_SINGULARITY_TOL) return VectorN<Real, 3>{0.0, 0.0, 0.0};  // On the wire
 			
 			// B direction: d × r̂ (right-hand rule), magnitude: constant/r
-			Vec3Cart B_dir = VectorProduct(_line.Direction(), radial.GetAsUnitVector());
+			Vec3Cart B_dir = VectorProduct(_line.Direction(), radial.Normalized());
 			Real factor = _constant / std::sqrt(r_sq);
 			
 			return VectorN<Real, 3>{factor * B_dir.X(), factor * B_dir.Y(), factor * B_dir.Z()};
@@ -212,22 +214,23 @@ namespace MML::Fields
 	/// @brief Magnetic field from an infinite current-carrying plane
 	/// @details B = (μ₀K)/2, uniform field parallel to plane (perpendicular to current)
 	/// Plane at z=0 with surface current density K in x-direction
-	/// Field is ±(μ₀K/2) in y-direction (sign depends on which side of plane)
+	/// By the right-hand rule the field is -(μ₀K/2) in y-direction above the plane and +(μ₀K/2) below it
 	/// @note constant = μ₀K/2 where K is surface current density
 	class InfinitePlaneCurrentField : public IVectorFunction<3>
 	{
 	private:
 		Real _constant;        ///< μ₀K/2 - field magnitude
-		VectorN<Real, 3> _dir; ///< Field direction (perpendicular to current, parallel to plane)
+		VectorN<Real, 3> _dir; ///< Field direction above the plane (perpendicular to current, parallel to plane)
 	public:
-		/// @brief Default constructor: plane at z=0, current in x, field in ±y
-		InfinitePlaneCurrentField() : _constant(1.0), _dir{0.0, 1.0, 0.0} {}
+		/// @brief Default constructor: plane at z=0, current in +x, field in -y above the plane
+		InfinitePlaneCurrentField() : _constant(1.0), _dir{0.0, -1.0, 0.0} {}
 		/// @brief Constructor with specified constant
 		/// @param constant The value μ₀K/2 where K is surface current density
-		InfinitePlaneCurrentField(Real constant) : _constant(constant), _dir{0.0, 1.0, 0.0} {}
+		InfinitePlaneCurrentField(Real constant) : _constant(constant), _dir{0.0, -1.0, 0.0} {}
 		/// @brief Full constructor with custom field direction
 		/// @param constant The value μ₀K/2
-		/// @param fieldDirection Unit vector in field direction (should be normalized)
+		/// @param fieldDirection Unit vector in the direction of the field for z > 0 (should be normalized): K̂ × ẑ
+		/// for a current in the direction K̂
 		InfinitePlaneCurrentField(Real constant, const VectorN<Real, 3>& fieldDirection)
 			: _constant(constant), _dir(fieldDirection) {}
 
@@ -237,7 +240,7 @@ namespace MML::Fields
 		VectorN<Real, 3> operator()(const VectorN<Real, 3>& x) const
 		{
 			// Field direction flips across the plane (z=0)
-			Real sign = (x[2] >= 0.0) ? 1.0 : -1.0;
+			Real sign = (x[2] >= MML::Real(0.0)) ? MML::Real(1.0) : -MML::Real(1.0);
 			return sign * _constant * _dir;
 		}
 	};
@@ -339,7 +342,7 @@ namespace MML::Fields
 	/// @brief Source/sink field: v = Q·r/|r|³
 	/// @details Radial flow from (source, Q>0) or toward (sink, Q<0) origin.
 	/// Properties: ∇·v = 0 (except at origin), ∇×v = 0
-	/// @note Q is the volumetric flow rate (source strength)
+	/// @note Q is the source strength; the flux out of a closed surface around the source is 4πQ
 	class SourceSinkField : public IVectorFunction<3>
 	{
 	private:
@@ -435,7 +438,9 @@ namespace MML::Fields
 	};
 
 	/// @brief Mexican hat (Ricker wavelet) scalar field: Φ = A(1 - r²/σ²)exp(-r²/2σ²)
-	/// @details Laplacian of Gaussian. Zero mean, good for edge detection, wavelets.
+	/// @details The profile of the one-dimensional Ricker wavelet, in the distance from the center. Its mean is zero
+	/// only along a line through the center: over the whole space the integral is -2A(2π)^(3/2)σ³, and the field is
+	/// not the Laplacian of a Gaussian there (that has 3 - r²/σ² instead of 1 - r²/σ²).
 	/// Properties: positive center, negative ring, zero at r = σ.
 	class MexicanHatField : public IScalarFunction<3>
 	{
@@ -461,7 +466,7 @@ namespace MML::Fields
 			Real dz = x[2] - _center[2];
 			Real r_sq = dx*dx + dy*dy + dz*dz;
 			Real sigma_sq = _sigma * _sigma;
-			return _amplitude * (1.0 - r_sq / sigma_sq) * std::exp(-r_sq / (2.0 * sigma_sq));
+			return _amplitude * (MML::Real(1.0) - r_sq / sigma_sq) * std::exp(-r_sq / (MML::Real(2.0) * sigma_sq));
 		}
 	};
 

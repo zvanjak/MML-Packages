@@ -353,5 +353,5 @@ $$\bar{x} \pm t_{\alpha/2,n-1} \cdot \frac{s}{\sqrt{n}}$$
 ## See Also
 
 - [mml_packages/README.md](../README.md) - Package overview
-- [Optimization Package](../optimization/README.md) - Parameter estimation, fitting
-- [MML algorithms/Statistics.h](../../../mml/algorithms/) - Core statistical functions
+- [Optimization Package](README_Optimization.md) - Parameter estimation, fitting
+- [MML algorithms/Statistics.h](../libs/mml/algorithms/) - Core statistical functions

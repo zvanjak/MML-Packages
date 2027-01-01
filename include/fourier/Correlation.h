@@ -14,6 +14,7 @@
 #if !defined MML_CORRELATION_H
 #define MML_CORRELATION_H
 
+#include <mml/MMLExceptions.h>
 #include "mml/mml_export.h"
 
 #include <mml/algorithms/Fourier/Fourier.h>

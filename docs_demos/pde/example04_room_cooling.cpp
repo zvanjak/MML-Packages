@@ -219,7 +219,7 @@ void Docs_Demo_PDE_RoomTemperature() {
     );
     
     if (!vizResult.success) {
-        std::cerr << "Visualization failed: " << vizResult.errorMessage << "\n";
+        std::cerr << "Visualization failed: " << vizResult.message << "\n";
         return;
     }
     

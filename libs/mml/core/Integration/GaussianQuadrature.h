@@ -13,7 +13,9 @@
 #if !defined MML_GAUSSIAN_QUADRATURE_H
 #define MML_GAUSSIAN_QUADRATURE_H
 
+#include <limits>
 #include <vector>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -21,17 +23,23 @@
 #include <mml/base/StandardFunctions.h>
 #include "IntegrationBase.h"
 
+#include <mml/interfaces/IFunction.h>
+
 namespace MML
 {
 	/**
 	 * @brief Result structure for Gaussian quadrature computation
 	 */
 	struct GaussQuadratureRule {
+		static size_t CheckedOrder(int order) {
+			if (order <= 0) throw ArgumentError("Gaussian quadrature order must be positive");
+			return static_cast<size_t>(order);
+		}
 		std::vector<Real> nodes;    ///< Quadrature nodes (abscissas)
 		std::vector<Real> weights;  ///< Quadrature weights
 		int n;                      ///< Number of points
 		
-		GaussQuadratureRule(int numPoints) : nodes(numPoints), weights(numPoints), n(numPoints) {}
+		GaussQuadratureRule(int numPoints) : nodes(CheckedOrder(numPoints)), weights(numPoints), n(numPoints) {}
 	};
 
 	/*************************************************************************/
@@ -71,13 +79,13 @@ namespace MML
 			throw VectorDimensionError("GaussLegendre: x and w must have same size", static_cast<int>(x.size()), static_cast<int>(w.size()));
 		
 		int m = (n + 1) / 2;  // Exploit symmetry
-		Real xm = 0.5 * (x2 + x1);  // Midpoint
-		Real xl = 0.5 * (x2 - x1);  // Half-width
+		Real xl = IntegrationDetail::HalfWidth(x1, x2);
+		Real xm = std::midpoint(x1, x2);
 		
 		for (int i = 0; i < m; i++)
 		{
 			// Initial approximation for i-th root using asymptotic formula
-			Real z = std::cos(PI * (i + 0.75) / (n + 0.5));
+			Real z = std::cos(PI * (i + MML::Real(0.75)) / (n + MML::Real(0.5)));
 			
 			// Newton-Raphson iteration
 			int its = MAXIT;
@@ -91,11 +99,11 @@ namespace MML
 				{
 					Real p3 = p2;
 					p2 = p1;
-					p1 = ((2.0 * j + 1.0) * z * p2 - j * p3) / (j + 1);
+					p1 = ((MML::Real(2.0) * j + MML::Real(1.0)) * z * p2 - j * p3) / (j + 1);
 				}
 				
 				// Derivative: Pₙ'(z) = n(zPₙ - Pₙ₋₁)/(z² - 1)
-				pp = n * (z * p1 - p2) / (z * z - 1.0);
+				pp = n * (z * p1 - p2) / (z * z - MML::Real(1.0));
 				
 				z1 = z;
 				z = z1 - p1 / pp;  // Newton update
@@ -105,7 +113,7 @@ namespace MML
 			// Store symmetric nodes and weights
 			x[i] = xm - xl * z;
 			x[n - 1 - i] = xm + xl * z;
-			w[i] = 2.0 * xl / ((1.0 - z * z) * pp * pp);
+			w[i] = IntegrationDetail::Product({2, xl, Real(1) / ((1 - z * z) * pp * pp)});
 			w[n - 1 - i] = w[i];
 		}
 	}
@@ -123,6 +131,105 @@ namespace MML
 	/*************************************************************************/
 	/*****                   GAUSS-LAGUERRE                              *****/
 	/*************************************************************************/
+
+	namespace Detail
+	{
+		/// Eigenvalues of the symmetric tridiagonal matrix with the given diagonal; offDiagonal[k] couples k-1 and k.
+		/// Implicit QL iteration (Numerical Recipes 11.4) without eigenvectors; ascending order.
+		inline std::vector<Real> TridiagonalEigenvalues(std::vector<Real> d, std::vector<Real> e)
+		{
+			constexpr int maxIterations = 100;
+			const int n = static_cast<int>(d.size());
+			for (int i = 1; i < n; i++) e[i - 1] = e[i];
+			if (n > 0) e[n - 1] = 0;
+			for (int l = 0; l < n; l++) {
+				for (int iteration = 0;; ++iteration) {
+					int m = l;
+					while (m < n - 1 && std::abs(e[m]) > std::numeric_limits<Real>::epsilon() * (std::abs(d[m]) + std::abs(d[m + 1]))) ++m;
+					if (m == l) break;
+					if (iteration == maxIterations)
+						throw IntegrationTooManySteps("Gaussian quadrature: too many iterations", maxIterations);
+					Real g = (d[l + 1] - d[l]) / (2 * e[l]);
+					Real r = std::hypot(g, Real(1));
+					g = d[m] - d[l] + e[l] / (g + std::copysign(r, g));
+					Real s = 1, c = 1, p = 0;
+					int i = m - 1;
+					for (; i >= l; i--) {
+						const Real f = s * e[i], b = c * e[i];
+						e[i + 1] = r = std::hypot(f, g);
+						if (r == 0) {
+							d[i + 1] -= p;
+							e[m] = 0;
+							break;
+						}
+						s = f / r;
+						c = g / r;
+						g = d[i + 1] - p;
+						r = (d[i] - g) * s + 2 * c * b;
+						p = s * r;
+						d[i + 1] = g + p;
+						g = c * r - b;
+					}
+					if (r == 0 && i >= l) continue;
+					d[l] -= p;
+					e[l] = g;
+					e[m] = 0;
+				}
+			}
+			std::sort(d.begin(), d.end());
+			return d;
+		}
+
+		/// Gaussian rule from the recurrence of its orthonormal polynomials,
+		///     offDiagonal[k+1] p(k+1) = (x - diagonal[k]) p(k) - offDiagonal[k] p(k-1).
+		/// The nodes are the eigenvalues of the tridiagonal matrix (Golub and Welsch 1969), so no two of them can
+		/// be the same root, as happens with Newton's method from asymptotic starting values. One Newton step
+		/// removes the rounding error of the iteration. The weight is 1 / sum p(k)^2, which keeps its relative
+		/// accuracy however small it is. The polynomials are rescaled, because they overflow for high orders.
+		/// @param logIntegral Logarithm of the integral of the weight function
+		/// @param x,w Nodes in ascending order and their weights
+		inline void GaussRuleFromRecurrence(const std::vector<Real>& diagonal, const std::vector<Real>& offDiagonal,
+			Real logIntegral, std::vector<Real>& x, std::vector<Real>& w)
+		{
+			const int n = static_cast<int>(diagonal.size());
+			const Real large = std::sqrt(std::sqrt(std::numeric_limits<Real>::max()));
+			x = TridiagonalEigenvalues(diagonal, offDiagonal);
+			for (int i = 0; i < n; i++) {
+				Real logWeight = 0;
+				for (int pass = 0; pass < 2; pass++) {
+					Real previous = 0, current = 1, previousSlope = 0, slope = 0, squares = 0, logScale = 0;
+					for (int k = 0; k < n; k++) {
+						squares += current * current;
+						const Real below = k > 0 ? offDiagonal[k] : Real(0);
+						const Real above = k + 1 < n ? offDiagonal[k + 1] : Real(1);
+						const Real next = ((x[i] - diagonal[k]) * current - below * previous) / above;
+						const Real nextSlope = (current + (x[i] - diagonal[k]) * slope - below * previousSlope) / above;
+						previous = current;
+						previousSlope = slope;
+						current = next;
+						slope = nextSlope;
+						const Real size = std::max({std::abs(previous), std::abs(current), std::abs(previousSlope), std::abs(slope)});
+						if (size > large) {
+							for (Real* value : {&previous, &current, &previousSlope, &slope}) *value /= size;
+							squares = squares / size / size;
+							logScale += std::log(size);
+						}
+					}
+					if (pass == 0) {
+						const Real step = current / slope;
+						const Real gap = std::min(i > 0 ? x[i] - x[i - 1] : std::numeric_limits<Real>::max(),
+							i + 1 < n ? x[i + 1] - x[i] : std::numeric_limits<Real>::max());
+						if (std::abs(step) < gap / 4) x[i] -= step;
+					}
+					else
+						logWeight = logIntegral - std::log(squares) - 2 * logScale;
+				}
+				w[i] = std::exp(logWeight);
+				if (!std::isfinite(x[i]) || !std::isfinite(w[i]))
+					throw NumericalMethodError("Gaussian quadrature: weight is not representable for the given parameters");
+			}
+		}
+	}
 
 	/**
 	 * @brief Compute Gauss-Laguerre quadrature nodes and weights
@@ -144,61 +251,17 @@ namespace MML
 	 */
 	static void GaussLaguerre(std::vector<Real>& x, std::vector<Real>& w, Real alpha = 0.0)
 	{
-		const int MAXIT = 40;
-		// Use relaxed convergence: machine epsilon is too tight for higher-order
-		// polynomial evaluation which loses precision through the recurrence relation
-		const Real EPS = std::max(std::numeric_limits<Real>::epsilon() * 100, 
-		                          static_cast<Real>(1e-15));
-		
-		int n = static_cast<int>(x.size());
 		if (w.size() != x.size())
 			throw VectorDimensionError("GaussLaguerre: x and w must have same size", static_cast<int>(x.size()), static_cast<int>(w.size()));
-		
-		for (int i = 0; i < n; i++)
-		{
-			// Initial approximation for roots
-			Real z;
-			if (i == 0) {
-				z = (1.0 + alpha) * (3.0 + 0.92 * alpha) / (1.0 + 2.4 * n + 1.8 * alpha);
-			} else if (i == 1) {
-				z = x[0] + (15.0 + 6.25 * alpha) / (1.0 + 0.9 * alpha + 2.5 * n);
-			} else {
-				Real ai = i - 1;
-				z = x[i-1] + ((1.0 + 2.55 * ai) / (1.9 * ai) + 1.26 * ai * alpha / 
-				              (1.0 + 3.5 * ai)) * (x[i-1] - x[i-2]) / (1.0 + 0.3 * alpha);
-			}
-			
-			// Newton-Raphson iteration
-			int its;
-			Real pp, p2;
-			for (its = 0; its < MAXIT; its++)
-			{
-				Real p1 = 1.0;
-				p2 = 0.0;
-				
-				// Evaluate Laguerre polynomial using recurrence
-				for (int j = 0; j < n; j++)
-				{
-					Real p3 = p2;
-					p2 = p1;
-					p1 = ((2 * j + 1 + alpha - z) * p2 - (j + alpha) * p3) / (j + 1);
-				}
-				
-				// Derivative
-				pp = (n * p1 - (n + alpha) * p2) / z;
-				
-				Real z1 = z;
-				z = z1 - p1 / pp;
-					if (std::abs(z - z1) <= EPS * (1.0 + std::abs(z))) break;
-			}
-			if (its >= MAXIT)
-				throw IntegrationTooManySteps("GaussLaguerre: too many iterations", MAXIT);
-			
-			x[i] = z;
-			// Weight formula using gamma functions
-			w[i] = -std::exp(Functions::LGamma(alpha + n) - Functions::LGamma(static_cast<Real>(n))) 
-			       / (pp * n * p2);
+		if (!std::isfinite(alpha) || alpha <= -1)
+			throw NumericalMethodError("GaussLaguerre: alpha must be finite and > -1");
+		std::vector<Real> diagonal(x.size()), offDiagonal(x.size());
+		for (size_t k = 0; k < x.size(); k++) {
+			const Real order = static_cast<Real>(k);
+			diagonal[k] = 2 * order + 1 + alpha;
+			offDiagonal[k] = std::sqrt(order * (order + alpha));
 		}
+		Detail::GaussRuleFromRecurrence(diagonal, offDiagonal, Functions::LGamma(alpha + 1), x, w);
 	}
 
 	/**
@@ -234,65 +297,22 @@ namespace MML
 	 */
 	static void GaussHermite(std::vector<Real>& x, std::vector<Real>& w)
 	{
-		const Real EPS = std::numeric_limits<Real>::epsilon();
-		const Real PIM4 = 0.7511255444649425;  // π^(-1/4)
-		const int MAXIT = 15;  // Increased for edge cases
-		
-		int n = static_cast<int>(x.size());
 		if (w.size() != x.size())
 			throw VectorDimensionError("GaussHermite: x and w must have same size", static_cast<int>(x.size()), static_cast<int>(w.size()));
-		
-		int m = (n + 1) / 2;  // Exploit symmetry
-		Real z = 0.0;  // Moved outside loop - needed for initial guess formulas
-		
-		for (int i = 0; i < m; i++)
-		{
-			// Initial approximation for roots (z preserves value from previous iteration)
-			if (i == 0) {
-				z = std::sqrt(static_cast<Real>(2 * n + 1)) - 
-				    1.85575 * std::pow(static_cast<Real>(2 * n + 1), -0.16667);
-			} else if (i == 1) {
-				z = z - 1.14 * std::pow(static_cast<Real>(n), 0.426) / z;
-			} else if (i == 2) {
-				z = 1.86 * z - 0.86 * x[0];
-			} else if (i == 3) {
-				z = 1.91 * z - 0.91 * x[1];
-			} else {
-				z = 2.0 * z - x[i - 2];
-			}
-			
-			// Newton-Raphson iteration
-			int its;
-			Real pp;
-			for (its = 0; its < MAXIT; its++)
-			{
-				Real p1 = PIM4;
-				Real p2 = 0.0;
-				
-				// Evaluate Hermite polynomial using recurrence (normalized form)
-				for (int j = 0; j < n; j++)
-				{
-					Real p3 = p2;
-					p2 = p1;
-					p1 = z * std::sqrt(2.0 / (j + 1)) * p2 - 
-					     std::sqrt(static_cast<Real>(j) / (j + 1)) * p3;
-				}
-				
-				// Derivative
-				pp = std::sqrt(static_cast<Real>(2 * n)) * p2;
-				
-				Real z1 = z;
-				z = z1 - p1 / pp;
-				if (std::abs(z - z1) <= EPS * (1.0 + std::abs(z))) break;
-			}
-			if (its >= MAXIT)
-				throw IntegrationTooManySteps("GaussHermite: too many iterations", MAXIT);
-			
-			// Store symmetric nodes and weights
-			x[i] = z;
-			x[n - 1 - i] = -z;
-			w[i] = 2.0 / (pp * pp);
-			w[n - 1 - i] = w[i];
+		std::vector<Real> diagonal(x.size()), offDiagonal(x.size());
+		for (size_t k = 0; k < x.size(); k++)
+			offDiagonal[k] = std::sqrt(static_cast<Real>(k) / 2);
+		Detail::GaussRuleFromRecurrence(diagonal, offDiagonal, std::log(Constants::PI) / 2, x, w);
+		std::reverse(x.begin(), x.end());
+		std::reverse(w.begin(), w.end());
+
+		// The rule is symmetric about zero
+		const size_t n = x.size();
+		for (size_t i = 0; i < n - i; i++) {
+			const size_t mirror = n - 1 - i;
+			x[i] = i == mirror ? Real(0) : (x[i] - x[mirror]) / 2;
+			x[mirror] = i == mirror ? Real(0) : -x[i];
+			w[i] = w[mirror] = (w[i] + w[mirror]) / 2;
 		}
 	}
 
@@ -334,98 +354,29 @@ namespace MML
 	static void GaussJacobi(std::vector<Real>& x, std::vector<Real>& w, 
 	                        Real alpha, Real beta)
 	{
-		const int MAXIT = 15;
-		const Real EPS = std::numeric_limits<Real>::epsilon();
-		
-		int n = static_cast<int>(x.size());
 		if (w.size() != x.size())
 			throw VectorDimensionError("GaussJacobi: x and w must have same size", static_cast<int>(x.size()), static_cast<int>(w.size()));
-		if (alpha <= -1.0 || beta <= -1.0)
+		if (!std::isfinite(alpha) || !std::isfinite(beta) || alpha <= -1.0 || beta <= -1.0)
 			throw NumericalMethodError("GaussJacobi: alpha and beta must be > -1");
-		
-		Real alfbet = alpha + beta;
-		Real z = 0.0;  // Moved outside loop - needed for initial guess formulas
-		
-		for (int i = 0; i < n; i++)
-		{
-			// Initial approximation for roots (z preserves value from previous iteration)
-			if (i == 0) {
-				Real an = alpha / n;
-				Real bn = beta / n;
-				Real r1 = (1.0 + alpha) * (2.78 / (4.0 + n * n) + 0.768 * an / n);
-				Real r2 = 1.0 + 1.48 * an + 0.96 * bn + 0.452 * an * an + 0.83 * an * bn;
-				z = 1.0 - r1 / r2;
-			} else if (i == 1) {
-				Real r1 = (4.1 + alpha) / ((1.0 + alpha) * (1.0 + 0.156 * alpha));
-				Real r2 = 1.0 + 0.06 * (n - 8.0) * (1.0 + 0.12 * alpha) / n;
-				Real r3 = 1.0 + 0.012 * beta * (1.0 + 0.25 * std::abs(alpha)) / n;
-				z = z - (1.0 - z) * r1 * r2 * r3;
-			} else if (i == 2) {
-				Real r1 = (1.67 + 0.28 * alpha) / (1.0 + 0.37 * alpha);
-				Real r2 = 1.0 + 0.22 * (n - 8.0) / n;
-				Real r3 = 1.0 + 8.0 * beta / ((6.28 + beta) * n * n);
-				z = z - (x[0] - z) * r1 * r2 * r3;
-			} else if (i == n - 2) {
-				Real r1 = (1.0 + 0.235 * beta) / (0.766 + 0.119 * beta);
-				Real r2 = 1.0 / (1.0 + 0.639 * (n - 4.0) / (1.0 + 0.71 * (n - 4.0)));
-				Real r3 = 1.0 / (1.0 + 20.0 * alpha / ((7.5 + alpha) * n * n));
-				z = z + (z - x[n - 4]) * r1 * r2 * r3;
-			} else if (i == n - 1) {
-				Real r1 = (1.0 + 0.37 * beta) / (1.67 + 0.28 * beta);
-				Real r2 = 1.0 / (1.0 + 0.22 * (n - 8.0) / n);
-				Real r3 = 1.0 / (1.0 + 8.0 * alpha / ((6.28 + alpha) * n * n));
-				z = z + (z - x[n - 3]) * r1 * r2 * r3;
-			} else {
-				z = 3.0 * x[i - 1] - 3.0 * x[i - 2] + x[i - 3];
+
+		const Real sum = alpha + beta;
+		std::vector<Real> diagonal(x.size()), offDiagonal(x.size());
+		for (size_t k = 0; k < x.size(); k++) {
+			const Real order = static_cast<Real>(k), twice = 2 * order + sum;
+			if (k == 0) {
+				diagonal[k] = (beta - alpha) / (sum + 2);
+				continue;
 			}
-			
-			// Newton-Raphson iteration
-			int its;
-			Real pp, p2;
-			for (its = 0; its < MAXIT; its++)
-			{
-				Real temp = 2.0 + alfbet;
-				Real p1 = (alpha - beta + temp * z) / 2.0;
-				p2 = 1.0;
-				
-				// Evaluate Jacobi polynomial using recurrence
-				for (int j = 2; j <= n; j++)
-				{
-					Real p3 = p2;
-					p2 = p1;
-					temp = 2 * j + alfbet;
-					Real a = 2 * j * (j + alfbet) * (temp - 2.0);
-					Real b = (temp - 1.0) * (alpha * alpha - beta * beta + temp * (temp - 2.0) * z);
-					Real c = 2.0 * (j - 1 + alpha) * (j - 1 + beta) * temp;
-					p1 = (b * p2 - c * p3) / a;
-				}
-				
-				// Derivative
-				Real temp2 = 2 * n + alfbet;
-				pp = (n * (alpha - beta - temp2 * z) * p1 + 
-				      2.0 * (n + alpha) * (n + beta) * p2) / (temp2 * (1.0 - z * z));
-				
-				Real z1 = z;
-				z = z1 - p1 / pp;
-				if (std::abs(z - z1) <= EPS) break;
-			}
-			if (its >= MAXIT)
-				throw IntegrationTooManySteps("GaussJacobi: too many iterations", MAXIT);
-			
-			x[i] = z;
-			// Weight formula using gamma functions - computed in log domain to avoid overflow
-			// For extreme parameters (large n, α, β), exp(LGamma(...)) can overflow
-			Real temp = 2 * n + alfbet;
-			Real log_weight = Functions::LGamma(alpha + n) + Functions::LGamma(beta + n) -
-			                  Functions::LGamma(n + 1.0) - Functions::LGamma(n + alfbet + 1.0) +
-			                  alfbet * std::log(2.0);
-			
-			// Check for overflow before calling exp() (exp(709) ≈ 1.7e308, near DBL_MAX)
-			if (log_weight > 700.0) {
-				throw NumericalMethodError("GaussJacobi: weight computation overflow for given parameters (log_weight=" + std::to_string(log_weight) + ")");
-			}
-			w[i] = std::exp(log_weight) * temp / (pp * p2);
+			diagonal[k] = (beta - alpha) * sum / (twice * (twice + 2));
+			// For k = 1 the factors (k + alpha + beta) and (2k + alpha + beta - 1) are equal and may both vanish
+			offDiagonal[k] = 2 / twice * std::sqrt(order * (order + alpha) * (order + beta) / (twice + 1)
+				* (k == 1 ? Real(1) : (order + sum) / (twice - 1)));
 		}
+		const Real logIntegral = (sum + 1) * std::log(Real(2)) + Functions::LGamma(alpha + 1) + Functions::LGamma(beta + 1)
+			- Functions::LGamma(sum + 2);
+		Detail::GaussRuleFromRecurrence(diagonal, offDiagonal, logIntegral, x, w);
+		std::reverse(x.begin(), x.end());
+		std::reverse(w.begin(), w.end());
 	}
 
 	/**
@@ -461,7 +412,7 @@ namespace MML
 		Real wgt = Constants::PI / n;
 		for (int i = 0; i < n; i++)
 		{
-			x[i] = std::cos(Constants::PI * (2 * i + 1) / (2.0 * n));
+			x[i] = std::cos(Constants::PI * (2 * i + 1) / (MML::Real(2.0) * n));
 			w[i] = wgt;
 		}
 	}
@@ -522,14 +473,31 @@ namespace MML
 	 * @param rule Pre-computed quadrature rule (nodes and weights)
 	 * @return Approximate integral value
 	 */
-	static Real IntegrateWithRule(const IRealFunction& func, const GaussQuadratureRule& rule)
+	static Real IntegrateWithRuleImpl(const IRealFunction& func, const GaussQuadratureRule& rule,
+		IntegrationResult* progress, bool checkFinite)
 	{
-		Real sum = 0.0;
+		if (rule.n <= 0 || rule.nodes.size() != static_cast<size_t>(rule.n) || rule.weights.size() != rule.nodes.size())
+			throw ArgumentError("Gaussian quadrature: inconsistent rule storage");
+		for (int i = 0; i < rule.n; ++i)
+			if (!std::isfinite(rule.nodes[i]) || !std::isfinite(rule.weights[i]))
+				throw ArgumentError("Gaussian quadrature: rule nodes and weights must be finite");
+		IntegrationDetail::Sum sum;
+		int evaluations = 0;
+		auto counted = [&](Real point) {
+			if (progress) progress->function_evaluations = evaluations;
+			return func(point);
+		};
 		for (int i = 0; i < rule.n; i++)
 		{
-			sum += rule.weights[i] * func(rule.nodes[i]);
+			sum.Add(IntegrationDetail::Product({rule.weights[i],
+				IntegrationDetail::Sample(counted, evaluations, checkFinite, rule.nodes[i])}));
 		}
-		return sum;
+		IntegrationDetail::RequireFinite(sum.Value(), "Gaussian quadrature");
+		return sum.Value();
+	}
+
+	static Real IntegrateWithRule(const IRealFunction& func, const GaussQuadratureRule& rule) {
+		return IntegrateWithRuleImpl(func, rule, nullptr, true);
 	}
 
 	/**
@@ -543,27 +511,30 @@ namespace MML
 	 * @param n Number of quadrature points (default 20)
 	 * @return IntegrationResult with value (error_estimate = 0 for non-adaptive)
 	 */
-	static IntegrationResult IntegrateGaussLegendre(const IRealFunction& func, 
+	static IntegrationResult IntegrateGaussLegendreCore(const IRealFunction& func, 
 	                                                 Real a, Real b, int n = 20)
 	{
 		auto rule = GaussLegendreRule(n, a, b);
 		Real value = IntegrateWithRule(func, rule);
-		return IntegrationResult(value, 0.0, 1, true);
+		return IntegrationResult::FixedRule(value, rule.n);
+	}
+
+	static inline Real IntegrateGaussLegendre(const IRealFunction& func,
+	                                                 Real a, Real b, int n = 20)
+	{
+		return IntegrateGaussLegendreCore(func, a, b, n).ValueOrThrow("IntegrateGaussLegendre");
 	}
 
 	/// @brief Detailed variant with AlgorithmStatus, timing, and diagnostics
-	static IntegrationDetailedResult IntegrateGaussLegendreDetailed(const IRealFunction& func, 
+	static inline IntegrationDetailedResult IntegrateGaussLegendreDetailed(const IRealFunction& func,
 	                                                                 Real a, Real b, int n = 20,
 	                                                                 const IntegrationConfig& config = IntegrationConfig())
 	{
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"GaussLegendre", config, [&](IntegrationDetailedResult& r) {
 				auto rule = GaussLegendreRule(n, a, b);
-				r.value = IntegrateWithRule(func, rule);
-				r.error_estimate = 0.0;
-				r.iterations = 1;
-				r.converged = true;
-				r.function_evaluations = n;
+				r.value = IntegrateWithRuleImpl(func, rule, &r, config.check_finite);
+				r.MarkFixedRule(n);
 			});
 	}
 
@@ -578,27 +549,30 @@ namespace MML
 	 * @param alpha Exponent parameter (default 0)
 	 * @return IntegrationResult
 	 */
-	static IntegrationResult IntegrateGaussLaguerre(const IRealFunction& func, 
+	static IntegrationResult IntegrateGaussLaguerreCore(const IRealFunction& func, 
 	                                                 int n = 20, Real alpha = 0.0)
 	{
 		auto rule = GaussLaguerreRule(n, alpha);
 		Real value = IntegrateWithRule(func, rule);
-		return IntegrationResult(value, 0.0, 1, true);
+		return IntegrationResult::FixedRule(value, rule.n);
+	}
+
+	static inline Real IntegrateGaussLaguerre(const IRealFunction& func,
+	                                                 int n = 20, Real alpha = 0.0)
+	{
+		return IntegrateGaussLaguerreCore(func, n, alpha).ValueOrThrow("IntegrateGaussLaguerre");
 	}
 
 	/// @brief Detailed variant with AlgorithmStatus, timing, and diagnostics
-	static IntegrationDetailedResult IntegrateGaussLaguerreDetailed(const IRealFunction& func, 
+	static inline IntegrationDetailedResult IntegrateGaussLaguerreDetailed(const IRealFunction& func,
 	                                                                 int n = 20, Real alpha = 0.0,
 	                                                                 const IntegrationConfig& config = IntegrationConfig())
 	{
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"GaussLaguerre", config, [&](IntegrationDetailedResult& r) {
 				auto rule = GaussLaguerreRule(n, alpha);
-				r.value = IntegrateWithRule(func, rule);
-				r.error_estimate = 0.0;
-				r.iterations = 1;
-				r.converged = true;
-				r.function_evaluations = n;
+				r.value = IntegrateWithRuleImpl(func, rule, &r, config.check_finite);
+				r.MarkFixedRule(n);
 			});
 	}
 
@@ -612,26 +586,28 @@ namespace MML
 	 * @param n Number of quadrature points (default 20)
 	 * @return IntegrationResult
 	 */
-	static IntegrationResult IntegrateGaussHermite(const IRealFunction& func, int n = 20)
+	static IntegrationResult IntegrateGaussHermiteCore(const IRealFunction& func, int n = 20)
 	{
 		auto rule = GaussHermiteRule(n);
 		Real value = IntegrateWithRule(func, rule);
-		return IntegrationResult(value, 0.0, 1, true);
+		return IntegrationResult::FixedRule(value, rule.n);
+	}
+
+	static inline Real IntegrateGaussHermite(const IRealFunction& func, int n = 20)
+	{
+		return IntegrateGaussHermiteCore(func, n).ValueOrThrow("IntegrateGaussHermite");
 	}
 
 	/// @brief Detailed variant with AlgorithmStatus, timing, and diagnostics
-	static IntegrationDetailedResult IntegrateGaussHermiteDetailed(const IRealFunction& func, 
+	static inline IntegrationDetailedResult IntegrateGaussHermiteDetailed(const IRealFunction& func,
 	                                                                int n = 20,
 	                                                                const IntegrationConfig& config = IntegrationConfig())
 	{
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"GaussHermite", config, [&](IntegrationDetailedResult& r) {
 				auto rule = GaussHermiteRule(n);
-				r.value = IntegrateWithRule(func, rule);
-				r.error_estimate = 0.0;
-				r.iterations = 1;
-				r.converged = true;
-				r.function_evaluations = n;
+				r.value = IntegrateWithRuleImpl(func, rule, &r, config.check_finite);
+				r.MarkFixedRule(n);
 			});
 	}
 
@@ -652,27 +628,30 @@ namespace MML
 	 * @param n Number of quadrature points (default 20)
 	 * @return IntegrationResult
 	 */
-	static IntegrationResult IntegrateGaussJacobi(const IRealFunction& func, 
+	static IntegrationResult IntegrateGaussJacobiCore(const IRealFunction& func, 
 	                                               Real alpha, Real beta, int n = 20)
 	{
 		auto rule = GaussJacobiRule(n, alpha, beta);
 		Real value = IntegrateWithRule(func, rule);
-		return IntegrationResult(value, 0.0, 1, true);
+		return IntegrationResult::FixedRule(value, rule.n);
+	}
+
+	static inline Real IntegrateGaussJacobi(const IRealFunction& func,
+	                                               Real alpha, Real beta, int n = 20)
+	{
+		return IntegrateGaussJacobiCore(func, alpha, beta, n).ValueOrThrow("IntegrateGaussJacobi");
 	}
 
 	/// @brief Detailed variant with AlgorithmStatus, timing, and diagnostics
-	static IntegrationDetailedResult IntegrateGaussJacobiDetailed(const IRealFunction& func, 
+	static inline IntegrationDetailedResult IntegrateGaussJacobiDetailed(const IRealFunction& func,
 	                                                               Real alpha, Real beta, int n = 20,
 	                                                               const IntegrationConfig& config = IntegrationConfig())
 	{
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"GaussJacobi", config, [&](IntegrationDetailedResult& r) {
 				auto rule = GaussJacobiRule(n, alpha, beta);
-				r.value = IntegrateWithRule(func, rule);
-				r.error_estimate = 0.0;
-				r.iterations = 1;
-				r.converged = true;
-				r.function_evaluations = n;
+				r.value = IntegrateWithRuleImpl(func, rule, &r, config.check_finite);
+				r.MarkFixedRule(n);
 			});
 	}
 
@@ -688,26 +667,28 @@ namespace MML
 	 * @param n Number of quadrature points (default 20)
 	 * @return IntegrationResult
 	 */
-	static IntegrationResult IntegrateGaussChebyshev1(const IRealFunction& func, int n = 20)
+	static IntegrationResult IntegrateGaussChebyshev1Core(const IRealFunction& func, int n = 20)
 	{
 		auto rule = GaussChebyshev1Rule(n);
 		Real value = IntegrateWithRule(func, rule);
-		return IntegrationResult(value, 0.0, 1, true);
+		return IntegrationResult::FixedRule(value, rule.n);
+	}
+
+	static inline Real IntegrateGaussChebyshev1(const IRealFunction& func, int n = 20)
+	{
+		return IntegrateGaussChebyshev1Core(func, n).ValueOrThrow("IntegrateGaussChebyshev1");
 	}
 
 	/// @brief Detailed variant with AlgorithmStatus, timing, and diagnostics
-	static IntegrationDetailedResult IntegrateGaussChebyshev1Detailed(const IRealFunction& func, 
+	static inline IntegrationDetailedResult IntegrateGaussChebyshev1Detailed(const IRealFunction& func,
 	                                                                   int n = 20,
 	                                                                   const IntegrationConfig& config = IntegrationConfig())
 	{
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"GaussChebyshev1", config, [&](IntegrationDetailedResult& r) {
 				auto rule = GaussChebyshev1Rule(n);
-				r.value = IntegrateWithRule(func, rule);
-				r.error_estimate = 0.0;
-				r.iterations = 1;
-				r.converged = true;
-				r.function_evaluations = n;
+				r.value = IntegrateWithRuleImpl(func, rule, &r, config.check_finite);
+				r.MarkFixedRule(n);
 			});
 	}
 
@@ -723,26 +704,28 @@ namespace MML
 	 * @param n Number of quadrature points (default 20)
 	 * @return IntegrationResult
 	 */
-	static IntegrationResult IntegrateGaussChebyshev2(const IRealFunction& func, int n = 20)
+	static IntegrationResult IntegrateGaussChebyshev2Core(const IRealFunction& func, int n = 20)
 	{
 		auto rule = GaussChebyshev2Rule(n);
 		Real value = IntegrateWithRule(func, rule);
-		return IntegrationResult(value, 0.0, 1, true);
+		return IntegrationResult::FixedRule(value, rule.n);
+	}
+
+	static inline Real IntegrateGaussChebyshev2(const IRealFunction& func, int n = 20)
+	{
+		return IntegrateGaussChebyshev2Core(func, n).ValueOrThrow("IntegrateGaussChebyshev2");
 	}
 
 	/// @brief Detailed variant with AlgorithmStatus, timing, and diagnostics
-	static IntegrationDetailedResult IntegrateGaussChebyshev2Detailed(const IRealFunction& func, 
+	static inline IntegrationDetailedResult IntegrateGaussChebyshev2Detailed(const IRealFunction& func,
 	                                                                   int n = 20,
 	                                                                   const IntegrationConfig& config = IntegrationConfig())
 	{
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"GaussChebyshev2", config, [&](IntegrationDetailedResult& r) {
 				auto rule = GaussChebyshev2Rule(n);
-				r.value = IntegrateWithRule(func, rule);
-				r.error_estimate = 0.0;
-				r.iterations = 1;
-				r.converged = true;
-				r.function_evaluations = n;
+				r.value = IntegrateWithRuleImpl(func, rule, &r, config.check_finite);
+				r.MarkFixedRule(n);
 			});
 	}
 

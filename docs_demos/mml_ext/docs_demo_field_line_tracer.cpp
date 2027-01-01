@@ -17,34 +17,34 @@ namespace {
 
 class MovingChargeProjectionField2D : public MML::IVectorFunction<2> {
 public:
-    explicit MovingChargeProjectionField2D(Real beta)
+    explicit MovingChargeProjectionField2D(MML::Real beta)
         : _beta(beta)
     {
     }
 
-    MML::VectorN<Real, 2> operator()(const MML::VectorN<Real, 2>& point) const override
+    MML::VectorN<MML::Real, 2> operator()(const MML::VectorN<MML::Real, 2>& point) const override
     {
-        const Real x = point[0];
-        const Real y = point[1];
-        const Real gamma = 1.0 / std::sqrt(1.0 - _beta * _beta);
-        const Real scaledRadiusSquared = gamma * gamma * x * x + y * y;
+        const MML::Real x = point[0];
+        const MML::Real y = point[1];
+        const MML::Real gamma = 1.0 / std::sqrt(1.0 - _beta * _beta);
+        const MML::Real scaledRadiusSquared = gamma * gamma * x * x + y * y;
 
         if (scaledRadiusSquared < 1e-12) {
-            return MML::VectorN<Real, 2>{0.0, 0.0};
+            return MML::VectorN<MML::Real, 2>{0.0, 0.0};
         }
 
-        const Real radiusFactor = std::pow(scaledRadiusSquared, -1.5);
-        return MML::VectorN<Real, 2>{x * radiusFactor, gamma * y * radiusFactor};
+        const MML::Real radiusFactor = std::pow(scaledRadiusSquared, -1.5);
+        return MML::VectorN<MML::Real, 2>{x * radiusFactor, gamma * y * radiusFactor};
     }
 
 private:
-    Real _beta;
+    MML::Real _beta;
 };
 
 template<int N>
-std::vector<std::vector<MML::VectorN<Real, N>>> ToPointLines(const std::vector<MML::FieldLine<N>>& fieldLines)
+std::vector<std::vector<MML::VectorN<MML::Real, N>>> ToPointLines(const std::vector<MML::FieldLine<N>>& fieldLines)
 {
-    std::vector<std::vector<MML::VectorN<Real, N>>> pointLines;
+    std::vector<std::vector<MML::VectorN<MML::Real, N>>> pointLines;
     pointLines.reserve(fieldLines.size());
 
     for (const auto& line : fieldLines) {
@@ -74,13 +74,13 @@ void Docs_Demo_FieldLineTracer_MovingCharge()
     const auto bounds = MML::BoundingBox<2>::Create2D(-5.0, 5.0, -5.0, 5.0);
 
     constexpr int numLines = 24;
-    constexpr Real seedRadius = 0.1;
-    std::vector<MML::VectorN<Real, 2>> seedPoints;
+    constexpr MML::Real seedRadius = 0.1;
+    std::vector<MML::VectorN<MML::Real, 2>> seedPoints;
     seedPoints.reserve(numLines);
 
     for (int i = 0; i < numLines; ++i) {
-        const Real angle = 2.0 * MML::Constants::PI * static_cast<Real>(i) / static_cast<Real>(numLines);
-        seedPoints.push_back(MML::VectorN<Real, 2>{
+        const MML::Real angle = 2.0 * MML::Constants::PI * static_cast<MML::Real>(i) / static_cast<MML::Real>(numLines);
+        seedPoints.push_back(MML::VectorN<MML::Real, 2>{
             seedRadius * std::cos(angle),
             seedRadius * std::sin(angle)
         });
@@ -89,7 +89,7 @@ void Docs_Demo_FieldLineTracer_MovingCharge()
     std::cout << "FieldLineTracer moving-charge projection demo\n";
     std::cout << "      beta   gamma   lines   output\n";
 
-    for (const Real beta : {0.0, 0.5, 0.9, 0.99}) {
+    for (const MML::Real beta : {0.0, 0.5, 0.9, 0.99}) {
         MovingChargeProjectionField2D field(beta);
         MML::FieldLineTracer<2> tracer(config);
         const auto fieldLines = tracer.TraceFromSeedPoints(field, seedPoints, bounds);
@@ -101,7 +101,7 @@ void Docs_Demo_FieldLineTracer_MovingCharge()
             "FieldLineTracer moving-charge projection, beta = " + std::to_string(beta),
             fileName);
 
-        const Real gamma = beta < 1e-10 ? 1.0 : 1.0 / std::sqrt(1.0 - beta * beta);
+        const MML::Real gamma = beta < 1e-10 ? 1.0 : 1.0 / std::sqrt(1.0 - beta * beta);
         std::cout << std::fixed << std::setprecision(2)
                   << std::setw(10) << beta << " "
                   << std::setw(7) << std::setprecision(3) << gamma << " "

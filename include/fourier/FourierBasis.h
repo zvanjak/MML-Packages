@@ -13,6 +13,7 @@
 #if !defined MML_FOURIER_BASIS_H
 #define MML_FOURIER_BASIS_H
 
+#include <mml/MMLExceptions.h>
 #include "mml/mml_export.h"
 
 #include "MMLBase.h"
@@ -72,6 +73,9 @@ namespace MML::Fourier
 
 		// Weight function (uniform for Fourier)
 		Real WeightFunction(Real /*x*/) const override { return 1.0; }
+
+		/// Uses strict adaptive Gauss-Kronrod rather than the generic basis trapezoidal rule.
+		Real ComputeCoefficient(const IRealFunction& f, int n, Real eps = Precision::DefaultToleranceStrict) const override;
 
 		// Normalization: ||φₙ||² = ∫[-L,L] φₙ²(x) dx
 		Real Normalization(int n) const override {
@@ -198,6 +202,7 @@ namespace MML::Fourier
 
 		// Expand function in complex exponential basis
 		// Returns coefficients c₋ₙ, ..., c₋₁, c₀, c₁, ..., cₙ
+		/// Complex coefficients use strict adaptive Gauss-Kronrod with absolute/relative tolerance eps.
 		Vector<Complex> Expand(const IRealFunction& f, int N, Real eps = 1e-10) const;
 
 		// Evaluate expansion at point x

@@ -14,7 +14,7 @@
 #define MML_TIME_SERIES_H
 
 #include "MMLBase.h"
-#include "MMLExceptions.h"
+#include <mml/MMLExceptions.h>
 
 #include "mml/mml_export.h"
 

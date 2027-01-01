@@ -12,6 +12,8 @@
 #define MML_PERSISTENCE_JSON_H
 
 #include <mml/tools/persistence/PersistenceBase.h>
+#include <mml/tools/TextIOFormat.h>
+#include <mml/MMLExceptions.h>
 
 #include <cerrno>
 #include <cmath>
@@ -19,9 +21,12 @@
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -104,12 +109,94 @@ namespace Persistence
 
 	struct JsonParseResult
 	{
-		SerializeResult result;
+		IOResult result;
 		JsonValue value;
 	};
 
 	namespace Detail
 	{
+		inline IOResult ValidateJsonSaveOptions(const SaveOptions& options) {
+			if (options.precision < 0)
+				return SerializeFailure(IOError::INVALID_PARAMETERS, "JSON precision must be zero (automatic) or positive");
+			return SerializeSuccess();
+		}
+
+		template<class Type>
+		bool JsonNumberIsWritable(Type value) {
+			static_assert(std::is_floating_point_v<Type>, "JSON numbers require a floating-point scalar");
+			const long double number = value;
+			return std::isfinite(number) && number >= std::numeric_limits<double>::lowest()
+				&& number <= std::numeric_limits<double>::max();
+		}
+
+		inline bool IsJsonInteger(const JsonValue& value) {
+			if (value.type != JsonValueType::Number || !std::isfinite(value.number_value)
+				|| value.number_value != std::trunc(value.number_value))
+				return false;
+			if (value.number_text.empty()) return true;
+
+			// Check the preserved decimal token too: double may have rounded a fractional schema value.
+			const std::string_view text(value.number_text);
+			const auto exponentPosition = text.find_first_of("eE");
+			const auto mantissa = text.substr(0, exponentPosition);
+			const auto point = mantissa.find('.');
+			const auto fractional = point == std::string_view::npos ? 0 : mantissa.size() - point - 1;
+			std::size_t trailingZeros = 0;
+			bool nonzero = false;
+			for (std::size_t i = mantissa.size(); i > 0; --i) {
+				const char c = mantissa[i - 1];
+				if (c == '.' || c == '-') continue;
+				if (c != '0') { nonzero = true; break; }
+				++trailingZeros;
+			}
+			if (!nonzero) return true;
+			auto exponent = exponentPosition == std::string_view::npos ? std::string_view("0") : text.substr(exponentPosition + 1);
+			const bool negativeExponent = exponent.front() == '-';
+			if (exponent.front() == '+' || exponent.front() == '-') exponent.remove_prefix(1);
+			const auto firstNonzero = exponent.find_first_not_of('0');
+			exponent = firstNonzero == std::string_view::npos ? std::string_view("0") : exponent.substr(firstNonzero);
+			auto compareExponent = [&](std::size_t bound) {
+				const std::string limit = std::to_string(bound);
+				if (exponent.size() != limit.size()) return exponent.size() < limit.size() ? -1 : 1;
+				return exponent.compare(limit);
+			};
+			if (fractional >= trailingZeros) {
+				const auto required = fractional - trailingZeros;
+				if (negativeExponent) return required == 0 && exponent == "0";
+				return compareExponent(required) >= 0;
+			}
+			return !negativeExponent || compareExponent(trailingZeros - fractional) <= 0;
+		}
+
+		inline bool JsonIntegerEquals(const JsonValue* value, int expected) {
+			return value != nullptr && IsJsonInteger(*value) && value->number_value == expected;
+		}
+
+		inline IOResult ReadJsonDimension(const JsonValue& value, int& dimension) {
+			if (!IsJsonInteger(value) || value.number_value < 0)
+				return SerializeFailure(IOError::SCHEMA_MISMATCH, "JSON shape dimensions must be nonnegative integers");
+			if (value.number_value > std::numeric_limits<int>::max())
+				return SerializeFailure(IOError::ALLOCATION_LIMIT_EXCEEDED, "JSON shape exceeds supported dimension range");
+			dimension = static_cast<int>(value.number_value);
+			return SerializeSuccess();
+		}
+
+		inline bool JsonRealTypeMatches(const JsonValue* value) {
+			if (value == nullptr || value->type != JsonValueType::String) return false;
+			if constexpr (std::is_same_v<Real, float>) return value->string_value == "float";
+			else if constexpr (std::is_same_v<Real, double>) return value->string_value == "double";
+			else if constexpr (std::is_same_v<Real, long double>) return value->string_value == "long_double";
+			else return false;
+		}
+
+		template<class Type>
+		bool JsonScalarFits(const JsonValue& value) {
+			static_assert(std::is_floating_point_v<Type>, "JSON scalar validation requires a floating-point type");
+			const long double number = value.number_value;
+			return value.type == JsonValueType::Number && std::isfinite(number)
+				&& number >= std::numeric_limits<Type>::lowest() && number <= std::numeric_limits<Type>::max();
+		}
+
 		class JsonParser
 		{
 		public:
@@ -137,10 +224,8 @@ namespace Persistence
 			const std::string& _input;
 			std::size_t _pos = 0;
 
-			SerializeResult Fail(const std::string& message) const
-			{
-				return SerializeFailure(SerializeError::MALFORMED_INPUT,
-				                        message + " at byte " + std::to_string(_pos));
+			IOResult Fail(const std::string& message) const {
+				return SerializeFailure(IOError::MALFORMED_INPUT, message + " at byte " + std::to_string(_pos)).At(static_cast<std::int64_t>(_pos));
 			}
 
 			void SkipWhitespace()
@@ -165,8 +250,7 @@ namespace Persistence
 				return false;
 			}
 
-			JsonValue ParseValue(SerializeResult& result, std::size_t depth = 0)
-			{
+			JsonValue ParseValue(IOResult& result, std::size_t depth = 0) {
 				SkipWhitespace();
 				if (_pos >= _input.size())
 				{
@@ -192,8 +276,7 @@ namespace Persistence
 				return JsonValue::Null();
 			}
 
-			JsonValue ParseLiteral(const char* literal, JsonValue value, SerializeResult& result)
-			{
+			JsonValue ParseLiteral(const char* literal, JsonValue value, IOResult& result) {
 				const std::size_t start = _pos;
 				for (const char* p = literal; *p != '\0'; ++p)
 				{
@@ -209,8 +292,7 @@ namespace Persistence
 				return value;
 			}
 
-			JsonValue ParseString(SerializeResult& result)
-			{
+			JsonValue ParseString(IOResult& result) {
 				if (!Consume('"'))
 				{
 					result = Fail("Expected string opening quote");
@@ -268,8 +350,7 @@ namespace Persistence
 				return JsonValue::Null();
 			}
 
-			bool AppendUnicodeEscape(std::string& value, SerializeResult& result)
-			{
+			bool AppendUnicodeEscape(std::string& value, IOResult& result) {
 				unsigned codePoint = 0;
 				if (!ParseUnicodeCodeUnit(codePoint, result))
 					return false;
@@ -303,8 +384,7 @@ namespace Persistence
 				return true;
 			}
 
-			bool ParseUnicodeCodeUnit(unsigned& codeUnit, SerializeResult& result)
-			{
+			bool ParseUnicodeCodeUnit(unsigned& codeUnit, IOResult& result) {
 				if (_pos + 4 > _input.size())
 				{
 					result = Fail("Incomplete unicode escape");
@@ -354,8 +434,7 @@ namespace Persistence
 				}
 			}
 
-			JsonValue ParseNumber(SerializeResult& result)
-			{
+			JsonValue ParseNumber(IOResult& result) {
 				const std::size_t start = _pos;
 				if (_input[_pos] == '-') ++_pos;
 
@@ -399,10 +478,10 @@ namespace Persistence
 				}
 
 				const std::string text = _input.substr(start, _pos - start);
-				errno = 0;
-				char* endPtr = nullptr;
-				const double value = std::strtod(text.c_str(), &endPtr);
-				if (errno == ERANGE || endPtr == text.c_str() || *endPtr != '\0')
+				// Locale-independent: strtod honours the C locale and rejects "3.14" under a
+				// comma-decimal locale, so JSON (always '.') must not go through it.
+				double value = 0.0;
+				if (!TextIO::ParseFloatClassic<double>(text, value))
 				{
 					result = Fail("Invalid or out-of-range number");
 					return JsonValue::Null();
@@ -412,8 +491,7 @@ namespace Persistence
 				return JsonValue::Number(value, text);
 			}
 
-			JsonValue ParseArray(SerializeResult& result, std::size_t depth)
-			{
+			JsonValue ParseArray(IOResult& result, std::size_t depth) {
 				Consume('[');
 				JsonValue::Array values;
 				SkipWhitespace();
@@ -441,8 +519,7 @@ namespace Persistence
 				}
 			}
 
-			JsonValue ParseObject(SerializeResult& result, std::size_t depth)
-			{
+			JsonValue ParseObject(IOResult& result, std::size_t depth) {
 				Consume('{');
 				JsonValue::Object object;
 				std::vector<std::string> keyOrder;
@@ -497,26 +574,24 @@ namespace Persistence
 			for (int i = 0; i < indent; ++i) out << ' ';
 		}
 
-		inline SerializeResult ValidateJsonForWrite(const JsonValue& value)
-		{
+		inline IOResult ValidateJsonForWrite(const JsonValue& value) {
 			switch (value.type)
 			{
 			case JsonValueType::Number:
 				if (!std::isfinite(value.number_value))
-					return SerializeFailure(SerializeError::UNSUPPORTED_SCALAR,
-					                        "JSON writer cannot emit NaN or infinity as standard JSON numbers");
+					return SerializeFailure(IOError::UNSUPPORTED_SCALAR, "JSON writer cannot emit NaN or infinity as standard JSON numbers");
 				break;
 			case JsonValueType::Array:
 				for (const JsonValue& item : value.array_value)
 				{
-					SerializeResult result = ValidateJsonForWrite(item);
+					IOResult result = ValidateJsonForWrite(item);
 					if (!result.success) return result;
 				}
 				break;
 			case JsonValueType::Object:
 				for (const auto& entry : value.object_value)
 				{
-					SerializeResult result = ValidateJsonForWrite(entry.second);
+					IOResult result = ValidateJsonForWrite(entry.second);
 					if (!result.success) return result;
 				}
 				break;
@@ -562,11 +637,14 @@ namespace Persistence
 		return out.str();
 	}
 
-	inline SerializeResult WriteJson(std::ostream& out, const JsonValue& value, const SaveOptions& options = {})
-	{
-		SerializeResult validation = Detail::ValidateJsonForWrite(value);
+	inline IOResult WriteJson(std::ostream& out, const JsonValue& value, const SaveOptions& options = {}) {
+		IOResult validation = Detail::ValidateJsonSaveOptions(options);
+		if (!validation.success) return validation;
+		validation = Detail::ValidateJsonForWrite(value);
 		if (!validation.success)
 			return validation;
+
+		TextIO::ScopedTextFormat format(out, options.precision == 0 ? TextIO::RoundTripPrecision<double>() : options.precision);
 
 		const int indentStep = options.pretty_json ? 2 : 0;
 		std::function<void(const JsonValue&, int)> writeValue;
@@ -581,7 +659,7 @@ namespace Persistence
 				out << (json.bool_value ? "true" : "false");
 				break;
 			case JsonValueType::Number:
-				out << std::setprecision(options.precision) << json.number_value;
+				out << json.number_value;
 				break;
 			case JsonValueType::String:
 				out << '"' << EscapeJsonString(json.string_value) << '"';
@@ -618,14 +696,17 @@ namespace Persistence
 
 		writeValue(value, 0);
 		if (out.fail())
-			return SerializeFailure(SerializeError::WRITE_FAILED, "Failed to write JSON value");
+			return SerializeFailure(IOError::WRITE_FAILED, "Failed to write JSON value");
 		return SerializeSuccess();
 	}
 
 	inline std::string ToJsonString(const JsonValue& value, const SaveOptions& options = {})
 	{
 		std::ostringstream out;
-		WriteJson(out, value, options);
+		TextIO::ApplyClassicFormat(out);
+		const auto result = WriteJson(out, value, options);
+		if (!result)
+			throw FileIOError(result.message);
 		return out.str();
 	}
 

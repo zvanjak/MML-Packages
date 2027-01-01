@@ -38,7 +38,7 @@ The default build is static; configure with `-DBUILD_SHARED_LIBS=ON -DMML_STATIC
 
 ## Quick Start
 
-See the [PDE quick-start guide](../../docs/pde/Quick_Start_Guide.md) and its runnable Poisson and Heat counterparts in `docs_demos/pde/example01_1d_poisson.cpp` and `docs_demos/pde/example02_1d_heat.cpp`. The standalone consumer in `tests/pde/consumer_link.cpp` exercises all ten compiled solver classes for each of the three supported scalar types.
+See the [PDE quick-start guide](pde/Quick_Start_Guide.md) and its runnable Poisson and Heat counterparts in `docs_demos/pde/example01_1d_poisson.cpp` and `docs_demos/pde/example02_1d_heat.cpp`. The standalone consumer in `tests/pde/consumer_link.cpp` exercises all ten compiled solver classes for each of the three supported scalar types.
 
 ## API Reference
 
@@ -206,5 +206,5 @@ $$u^{n+1}_i = 2u^n_i - u^{n-1}_i + \frac{c^2\Delta t^2}{h^2}(u^n_{i+1} - 2u^n_i 
 ## See Also
 
 - [mml_packages/README.md](../README.md) - Package overview
-- [Optimization Package](../optimization/README.md) - Optimization of PDE parameters
-- [Systems Package](../systems/README.md) - ODE integration for time-dependent problems
+- [Optimization Package](README_Optimization.md) - Optimization of PDE parameters
+- [Systems Package](https://github.com/zvanjak/MML/blob/master/docs/systems/DynamicalSystem.md) - ODE integration for time-dependent problems

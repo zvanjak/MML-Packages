@@ -13,9 +13,11 @@
 #define MML_GEOMETRY_3D_SHAPES_H
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include <mml/MMLBase.h>
+#include <mml/MMLExceptions.h>
 #include <mml/base/Geometry/GeometryBase/Geometry2DShapes.h>
 
 
@@ -35,7 +37,7 @@ namespace MML {
 	public:
 		Real Radius() const { return _radius; }
 		Real& Radius() { return _radius; }
-		Real Diameter() const { return 2.0 * _radius; }
+		Real Diameter() const { return MML::Real(2.0) * _radius; }
 
 		SphereGeom()
 			: _radius(0.0) {}
@@ -44,24 +46,24 @@ namespace MML {
 
 		bool IsValid() const { return _radius > 0; }
 
-		Real Volume() const { return (4.0 / 3.0) * Constants::PI * _radius * _radius * _radius; }
-		Real SurfaceArea() const { return 4.0 * Constants::PI * _radius * _radius; }
+		Real Volume() const { return (MML::Real(4.0) / MML::Real(3.0)) * Constants::PI * _radius * _radius * _radius; }
+		Real SurfaceArea() const { return MML::Real(4.0) * Constants::PI * _radius * _radius; }
 
 		// Great circle (equator)
 		Circle GreatCircle() const { return Circle(_radius); }
 
 		// Spherical cap for given height h
-		Real CapArea(Real h) const { return 2.0 * Constants::PI * _radius * h; }
-		Real CapVolume(Real h) const { return Constants::PI * h * h * (3.0 * _radius - h) / 3.0; }
+		Real CapArea(Real h) const { return MML::Real(2.0) * Constants::PI * _radius * h; }
+		Real CapVolume(Real h) const { return Constants::PI * h * h * (MML::Real(3.0) * _radius - h) / MML::Real(3.0); }
 
 		// Spherical zone (between two parallel planes)
-		Real ZoneArea(Real h) const { return 2.0 * Constants::PI * _radius * h; }
+		Real ZoneArea(Real h) const { return MML::Real(2.0) * Constants::PI * _radius * h; }
 
-		static SphereGeom FromVolume(Real vol) { return SphereGeom(cbrt(3.0 * vol / (4.0 * Constants::PI))); }
-		static SphereGeom FromSurfaceArea(Real area) { return SphereGeom(sqrt(area / (4.0 * Constants::PI))); }
+		static SphereGeom FromVolume(Real vol) { return SphereGeom(cbrt(MML::Real(3.0) * vol / (MML::Real(4.0) * Constants::PI))); }
+		static SphereGeom FromSurfaceArea(Real area) { return SphereGeom(sqrt(area / (MML::Real(4.0) * Constants::PI))); }
 		static SphereGeom Circumscribed(const Rectangle& rect, Real depth) {
 			Real d = sqrt(rect.Width() * rect.Width() + rect.Height() * rect.Height() + depth * depth);
-			return SphereGeom(d / 2.0);
+			return SphereGeom(d / MML::Real(2.0));
 		}
 	};
 
@@ -78,7 +80,7 @@ namespace MML {
 		Real& Radius() { return _radius; }
 		Real Height() const { return _height; }
 		Real& Height() { return _height; }
-		Real Diameter() const { return 2.0 * _radius; }
+		Real Diameter() const { return MML::Real(2.0) * _radius; }
 
 		CylinderGeom()
 			: _radius(0.0)
@@ -91,9 +93,9 @@ namespace MML {
 
 		Real Volume() const { return Constants::PI * _radius * _radius * _height; }
 
-		Real LateralArea() const { return 2.0 * Constants::PI * _radius * _height; }
+		Real LateralArea() const { return MML::Real(2.0) * Constants::PI * _radius * _height; }
 		Real BaseArea() const { return Constants::PI * _radius * _radius; }
-		Real SurfaceArea() const { return LateralArea() + 2.0 * BaseArea(); }
+		Real SurfaceArea() const { return LateralArea() + MML::Real(2.0) * BaseArea(); }
 
 		Circle Base() const { return Circle(_radius); }
 
@@ -127,7 +129,7 @@ namespace MML {
 		bool IsValid() const { return _radius > 0 && _height > 0; }
 
 		Real SlantHeight() const { return sqrt(_radius * _radius + _height * _height); }
-		Real Volume() const { return Constants::PI * _radius * _radius * _height / 3.0; }
+		Real Volume() const { return Constants::PI * _radius * _radius * _height / MML::Real(3.0); }
 
 		Real LateralArea() const { return Constants::PI * _radius * SlantHeight(); }
 		Real BaseArea() const { return Constants::PI * _radius * _radius; }
@@ -176,7 +178,7 @@ namespace MML {
 			return sqrt(dr * dr + _height * _height);
 		}
 
-		Real Volume() const { return Constants::PI * _height * (_r1 * _r1 + _r1 * _r2 + _r2 * _r2) / 3.0; }
+		Real Volume() const { return Constants::PI * _height * (_r1 * _r1 + _r1 * _r2 + _r2 * _r2) / MML::Real(3.0); }
 
 		Real LateralArea() const { return Constants::PI * (_r1 + _r2) * SlantHeight(); }
 
@@ -227,25 +229,51 @@ namespace MML {
 		// Regular tetrahedron (all edges equal)
 		static Tetrahedron Regular(Real edge) { return Tetrahedron(edge, edge, edge, edge, edge, edge); }
 
-		bool IsRegular(Real eps = Defaults::ShapePropertyTolerance) const {
-			return std::abs(_ab - _ac) < eps && std::abs(_ab - _ad) < eps && std::abs(_ab - _bc) < eps && std::abs(_ab - _bd) < eps &&
-				   std::abs(_ab - _cd) < eps;
+		bool IsRegular(Real eps = Precision::ShapePropertyTolerance) const {
+			return std::ranges::all_of(std::array{_ac, _ad, _bc, _bd, _cd}, [&](Real edge) {
+				return detail::GeometryLengthsEqual(_ab, edge, _ab, eps);
+			});
 		}
 
-		// Volume using Cayley-Menger determinant
+		/// @brief Volume from the Gram determinant of AB, AC and AD (equivalent to Cayley-Menger).
+		/// @throws GeometryError for nonfinite, negative or nonrealizable edges, or volume overflow.
+		/// @note Realizable degenerate tetrahedra have zero volume; roundoff-sized negative determinants are clamped to zero.
 		Real Volume() const {
-			Real a2 = _ab * _ab, b2 = _ac * _ac, c2 = _ad * _ad;
-			Real d2 = _bc * _bc, e2 = _bd * _bd, f2 = _cd * _cd;
+			Real scale = 0;
+			for (Real edge : {_ab, _ac, _ad, _bc, _bd, _cd}) {
+				if (!std::isfinite(edge) || edge < 0)
+					throw GeometryError("Tetrahedron::Volume - edges must be finite and nonnegative");
+				scale = std::max(scale, edge);
+			}
+			if (scale == 0)
+				return 0;
 
-			// Cayley-Menger determinant / 288
-			Real term1 = a2 * f2 * (b2 + c2 + d2 + e2 - a2 - f2);
-			Real term2 = b2 * e2 * (a2 + c2 + d2 + f2 - b2 - e2);
-			Real term3 = c2 * d2 * (a2 + b2 + e2 + f2 - c2 - d2);
-			Real term4 = -a2 * b2 * f2 - a2 * c2 * e2 - b2 * c2 * d2;
-			Real term5 = -d2 * e2 * f2;
+			const Real a = _ab / scale, b = _ac / scale, c = _ad / scale;
+			const Real d = _bc / scale, e = _bd / scale, f = _cd / scale;
+			const auto validFace = [](Real x, Real y, Real z) {
+				return x + y >= z - Precision::RoundoffZeroThreshold &&
+					   x + z >= y - Precision::RoundoffZeroThreshold &&
+					   y + z >= x - Precision::RoundoffZeroThreshold;
+			};
+			if (!validFace(a, b, d) || !validFace(a, c, e) || !validFace(b, c, f) || !validFace(d, e, f))
+				throw GeometryError("Tetrahedron::Volume - edges violate a face triangle inequality");
 
-			Real det = term1 + term2 + term3 + term4 + term5;
-			return sqrt(std::abs(det)) / 12.0;
+			const Real a2 = a * a, b2 = b * b, c2 = c * c;
+			const Real g01 = (a2 + b2 - d * d) / 2;
+			const Real g02 = (a2 + c2 - e * e) / 2;
+			const Real g12 = (b2 + c2 - f * f) / 2;
+			const Real determinant = a2 * (b2 * c2 - g12 * g12)
+				- g01 * (g01 * c2 - g02 * g12) + g02 * (g01 * g12 - g02 * b2);
+			if (determinant < -Precision::RoundoffZeroThreshold)
+				throw GeometryError("Tetrahedron::Volume - edges do not define a realizable tetrahedron");
+
+			Real volume = std::sqrt(std::max(Real(0), determinant)) / 6;
+			volume *= scale;
+			volume *= scale;
+			volume *= scale;
+			if (!std::isfinite(volume))
+				throw GeometryError("Tetrahedron::Volume - volume is not representable");
+			return volume;
 		}
 
 		// Surface area (sum of four triangular faces)
@@ -263,13 +291,18 @@ namespace MML {
 		Triangle FaceACD() const { return Triangle(_ac, _ad, _cd); }
 		Triangle FaceBCD() const { return Triangle(_bc, _bd, _cd); }
 
-		// For regular tetrahedron
-		Real Inradius() const { return 3.0 * Volume() / SurfaceArea(); }
+		// Inscribed and circumscribed sphere
+		Real Inradius() const { return MML::Real(3.0) * Volume() / SurfaceArea(); }
 
 		Real Circumradius() const {
-			if (!IsRegular())
-				return 0; // Only valid for regular
-			return _ab * sqrt(6.0) / 4.0;
+			// The products of opposite edges are the sides of a triangle with the area 6 V R
+			const Real volume = Volume();
+			if (volume == 0)
+				throw GeometryError("Tetrahedron::Circumradius - the vertices are coplanar");
+			const Real scale = std::max({_ab, _ac, _ad, _bc, _bd, _cd});
+			const Real area = detail::GeometryTriangleArea((_ab / scale) * (_cd / scale), (_ac / scale) * (_bd / scale),
+				(_ad / scale) * (_bc / scale));
+			return scale * area / (6 * (volume / scale / scale / scale));
 		}
 	};
 
@@ -294,42 +327,40 @@ namespace MML {
 			, _polar(polar) {}
 
 		bool IsValid() const { return _equatorial > 0 && _polar > 0; }
-		bool IsSphere(Real eps = Defaults::ShapePropertyTolerance) const { return std::abs(_equatorial - _polar) < eps; }
+		bool IsSphere(Real eps = Precision::ShapePropertyTolerance) const { return detail::GeometryLengthsEqual(_equatorial, _polar, std::max(_equatorial, _polar), eps); }
 		bool IsOblate() const { return _equatorial > _polar; }	// flattened at poles (like Earth)
 		bool IsProlate() const { return _polar > _equatorial; } // elongated at poles
 
-		Real Volume() const { return (4.0 / 3.0) * Constants::PI * _equatorial * _equatorial * _polar; }
+		Real Volume() const { return (MML::Real(4.0) / MML::Real(3.0)) * Constants::PI * _equatorial * _equatorial * _polar; }
 
 		// Flattening f = (a - c) / a
 		Real Flattening() const { return (_equatorial - _polar) / _equatorial; }
 
 		// Eccentricity
 		Real Eccentricity() const {
-			if (IsOblate())
-				return sqrt(1.0 - (_polar * _polar) / (_equatorial * _equatorial));
-			else
-				return sqrt(1.0 - (_equatorial * _equatorial) / (_polar * _polar));
+			const Real longer = std::max(_equatorial, _polar), shorter = std::min(_equatorial, _polar);
+			return longer == 0 ? Real(0) : std::sqrt((longer - shorter) / longer * (1 + shorter / longer));
 		}
 
 		// Surface area (exact formula involves elliptic integrals, using approximation)
 		Real SurfaceArea() const {
-			if (IsSphere())
-				return 4.0 * Constants::PI * _equatorial * _equatorial;
+			if (_equatorial == _polar)
+				return MML::Real(4.0) * Constants::PI * _equatorial * _equatorial;
 
 			Real a = _equatorial, c = _polar;
 			if (IsOblate()) {
 				Real e = Eccentricity();
-				return 2.0 * Constants::PI * a * a * (1.0 + (1.0 - e * e) / e * atanh(e));
+				return MML::Real(2.0) * Constants::PI * a * a * (MML::Real(1.0) + (MML::Real(1.0) - e * e) / e * atanh(e));
 			} else // Prolate
 			{
 				Real e = Eccentricity();
-				return 2.0 * Constants::PI * a * a * (1.0 + c / (a * e) * asin(e));
+				return MML::Real(2.0) * Constants::PI * a * a * (MML::Real(1.0) + c / (a * e) * asin(e));
 			}
 		}
 
 		static Spheroid Earth() {
 			// WGS84 ellipsoid
-			return Spheroid(6378137.0, 6356752.3142);
+			return Spheroid(MML::Real(6378137.0), MML::Real(6356752.3142));
 		}
 	};
 
@@ -338,36 +369,36 @@ namespace MML {
 
 	class TorusGeom {
 	private:
-		Real _R; // major radius (center of tube to center of torus)
-		Real _r; // minor radius (radius of tube)
+		Real _majorRadius; // major radius (center of tube to center of torus)
+		Real _minorRadius; // minor radius (radius of tube)
 
 	public:
-		Real MajorRadius() const { return _R; }
-		Real& MajorRadius() { return _R; }
-		Real MinorRadius() const { return _r; }
-		Real& MinorRadius() { return _r; }
+		Real MajorRadius() const { return _majorRadius; }
+		Real& MajorRadius() { return _majorRadius; }
+		Real MinorRadius() const { return _minorRadius; }
+		Real& MinorRadius() { return _minorRadius; }
 
 		TorusGeom()
-			: _R(0.0)
-			, _r(0.0) {}
+			: _majorRadius(0.0)
+			, _minorRadius(0.0) {}
 		TorusGeom(Real major, Real minor)
-			: _R(major)
-			, _r(minor) {}
+			: _majorRadius(major)
+			, _minorRadius(minor) {}
 
-		bool IsValid() const { return _R > 0 && _r > 0; }
-		bool IsRingTorus() const { return _R > _r; }	// donut shape, hole in middle
-		bool IsHornTorus() const { return _R == _r; }	// tangent to axis
-		bool IsSpindleTorus() const { return _R < _r; } // self-intersecting
+		bool IsValid() const { return _majorRadius > 0 && _minorRadius > 0; }
+		bool IsRingTorus() const { return _majorRadius > _minorRadius; }	// donut shape, hole in middle
+		bool IsHornTorus() const { return _majorRadius == _minorRadius; }	// tangent to axis
+		bool IsSpindleTorus() const { return _majorRadius < _minorRadius; } // self-intersecting
 
-		Real Volume() const { return 2.0 * Constants::PI * Constants::PI * _R * _r * _r; }
-		Real SurfaceArea() const { return 4.0 * Constants::PI * Constants::PI * _R * _r; }
+		Real Volume() const { return MML::Real(2.0) * Constants::PI * Constants::PI * _majorRadius * _minorRadius * _minorRadius; }
+		Real SurfaceArea() const { return MML::Real(4.0) * Constants::PI * Constants::PI * _majorRadius * _minorRadius; }
 
 		// Inner and outer radii (for ring torus)
-		Real InnerRadius() const { return _R - _r; }
-		Real OuterRadius() const { return _R + _r; }
+		Real InnerRadius() const { return _majorRadius - _minorRadius; }
+		Real OuterRadius() const { return _majorRadius + _minorRadius; }
 
 		// Cross-section
-		Circle TubeCrossSection() const { return Circle(_r); }
+		Circle TubeCrossSection() const { return Circle(_minorRadius); }
 	};
 
 } // namespace MML

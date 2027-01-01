@@ -461,10 +461,11 @@ namespace MML::Optimization {
      * @param x0 Initial solution
      * @param T0 Initial temperature (default 100)
      * @param maxIter Maximum iterations (default 10000)
+     * @param seed Random seed (0 for random)
      * @return Optimization result
      */
-	inline HeuristicOptimizationResult SimulatedAnnealingMinimize(const ISingleObjectiveProblem& problem, const Vector<Real>& x0, Real T0 = 100.0, int maxIter = 10000) {
-		SimulatedAnnealing sa(T0, 1e-8, maxIter);
+	inline HeuristicOptimizationResult SimulatedAnnealingMinimize(const ISingleObjectiveProblem& problem, const Vector<Real>& x0, Real T0 = 100.0, int maxIter = 10000, unsigned int seed = 0) {
+		SimulatedAnnealing sa(T0, 1e-8, maxIter, 1000, SimulatedAnnealing::StopCriteria::Combined, seed);
 		return sa.Minimize(problem, x0);
 	}
 } // namespace MML::Optimization

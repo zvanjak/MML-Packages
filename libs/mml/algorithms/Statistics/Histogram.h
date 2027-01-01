@@ -12,6 +12,8 @@
 #define MML_STATISTICS_HISTOGRAM_H
 
 #include <mml/algorithms/Statistics.h>
+#include <mml/MMLExceptions.h>
+#include <algorithm>
 
 #include <map>
 
@@ -34,6 +36,25 @@ namespace MML
 					}
 				}
 
+				/// Spread that is only rounding noise of data this large.
+				inline Real NegligibleSpread(const Vector<Real>& data)
+				{
+					Real largest = 0;
+					for (int i = 0; i < data.size(); ++i)
+						largest = std::max(largest, std::abs(data[i]));
+					return Constants::Eps * largest;
+				}
+
+				inline void ValidateBinEdges(const Vector<Real>& binEdges, const char* functionName)
+				{
+					if (binEdges.size() < 2)
+						throw StatisticsError(std::string(functionName) + ": Need at least 2 bin edges");
+					for (int i = 0; i < binEdges.size(); ++i) {
+						if (std::isnan(binEdges[i]) || (i > 0 && !(binEdges[i] > binEdges[i - 1])))
+							throw StatisticsError(std::string(functionName) + ": Bin edges must be strictly increasing");
+					}
+				}
+
 				inline int StableCeilToBinCount(double value)
 				{
 					if (!std::isfinite(value) || value <= 0.0)
@@ -42,7 +63,7 @@ namespace MML
 						throw StatisticsError("Histogram bin count exceeds the supported integer range");
 
 					double nearestInteger = std::round(value);
-					double tolerance = 32.0 * std::numeric_limits<double>::epsilon()
+					double tolerance = PrecisionValues<double>::RoundoffZeroThreshold
 						* std::max(1.0, std::abs(value));
 					if (std::abs(value - nearestInteger) <= tolerance)
 						value = nearestInteger;
@@ -74,7 +95,7 @@ namespace MML
 				{
 					Vector<Real> centers(numBins);
 					for (int i = 0; i < numBins; ++i)
-						centers[i] = binEdges[i] + (binEdges[i + 1] - binEdges[i]) / REAL(2.0);
+						centers[i] = binEdges[i] + (binEdges[i + 1] - binEdges[i]) / static_cast<MML::Real>(2.0);
 					return centers;
 				}
 
@@ -172,16 +193,16 @@ namespace MML
 			{
 				Detail::ValidateBinningData(data, "ScottBinWidth");
 				if (data.size() == 1)
-					return REAL(1.0);
+					return static_cast<MML::Real>(1.0);
 
 				Real stdDev = SampleStdDev(data);
 				if (!std::isfinite(stdDev))
 					throw StatisticsError("ScottBinWidth produced a non-finite standard deviation");
-				if (stdDev <= Constants::Eps)
-					return REAL(1.0);
+				if (stdDev <= Detail::NegligibleSpread(data))
+					return static_cast<MML::Real>(1.0);
 
 				Real sampleScale = static_cast<Real>(std::pow(static_cast<double>(data.size()), -1.0 / 3.0));
-				return REAL(3.49) * stdDev * sampleScale;
+				return static_cast<MML::Real>(3.49) * stdDev * sampleScale;
 			}
 
 			/// Freedman-Diaconis rule: 2 * IQR * n^(-1/3).
@@ -189,16 +210,16 @@ namespace MML
 			{
 				Detail::ValidateBinningData(data, "FreedmanDiaconisBinWidth");
 				if (data.size() == 1)
-					return REAL(1.0);
+					return static_cast<MML::Real>(1.0);
 
 				Real iqr = IQR(data);
 				if (!std::isfinite(iqr))
 					throw StatisticsError("FreedmanDiaconisBinWidth produced a non-finite IQR");
-				if (iqr <= Constants::Eps)
+				if (iqr <= Detail::NegligibleSpread(data))
 					return ScottBinWidth(data);
 
 				Real sampleScale = static_cast<Real>(std::pow(static_cast<double>(data.size()), -1.0 / 3.0));
-				return REAL(2.0) * iqr * sampleScale;
+				return static_cast<MML::Real>(2.0) * iqr * sampleScale;
 			}
 
 			inline int GetBinCount(const Vector<Real>& data, BinningMethod method)
@@ -224,13 +245,13 @@ namespace MML
 					return SquareRootBinCount(data.size());
 				case BinningMethod::Scott: {
 					Real width = ScottBinWidth(data);
-					if (width <= Constants::Eps || range <= Constants::Eps)
+					if (range <= Detail::NegligibleSpread(data) || !(range / width >= 0))
 						return SturgesBinCount(data.size());
 					return Detail::StableCeilToBinCount(static_cast<double>(range / width));
 				}
 				case BinningMethod::FreedmanDiaconis: {
 					Real width = FreedmanDiaconisBinWidth(data);
-					if (width <= Constants::Eps || range <= Constants::Eps)
+					if (range <= Detail::NegligibleSpread(data) || !(range / width >= 0))
 						return SturgesBinCount(data.size());
 					return Detail::StableCeilToBinCount(static_cast<double>(range / width));
 				}
@@ -258,9 +279,9 @@ namespace MML
 				if (!std::isfinite(range))
 					throw StatisticsError("ComputeHistogram: Data range overflow");
 
-				if (range < Constants::Eps) {
-					Real lowerEdge = minValue - REAL(0.5);
-					Real upperEdge = minValue + REAL(0.5);
+				if (range <= Detail::NegligibleSpread(data)) {
+					Real lowerEdge = minValue - static_cast<MML::Real>(0.5);
+					Real upperEdge = minValue + static_cast<MML::Real>(0.5);
 					if (!(lowerEdge < minValue))
 						lowerEdge = std::nextafter(minValue, -std::numeric_limits<Real>::infinity());
 					if (!(upperEdge > minValue))
@@ -275,8 +296,8 @@ namespace MML
 					HistogramResult result;
 					result.binEdges = Vector<Real>({lowerEdge, upperEdge});
 					result.counts = Vector<int>({data.size()});
-					result.frequencies = Vector<Real>({REAL(1.0)});
-					result.density = Vector<Real>({REAL(1.0) / (upperEdge - lowerEdge)});
+					result.frequencies = Vector<Real>({static_cast<MML::Real>(1.0)});
+					result.density = Vector<Real>({static_cast<MML::Real>(1.0) / (upperEdge - lowerEdge)});
 					result.binWidth = upperEdge - lowerEdge;
 					result.numBins = 1;
 					result.totalCount = data.size();
@@ -521,6 +542,7 @@ namespace MML
 					throw StatisticsError("BinCount: Input data cannot be empty");
 				if (numBins < 1)
 					throw StatisticsError("BinCount: Need at least 2 bin edges");
+				Detail::ValidateBinEdges(binEdges, "BinCount");
 
 				Vector<int> counts(numBins);
 				for (int i = 0; i < numBins; ++i)
@@ -547,10 +569,13 @@ namespace MML
 					throw StatisticsError("Digitize: Input data cannot be empty");
 				if (numBins < 1)
 					throw StatisticsError("Digitize: Need at least 2 bin edges");
+				Detail::ValidateBinEdges(binEdges, "Digitize");
 
 				Vector<int> indices(n);
 				for (int i = 0; i < n; ++i) {
 					Real val = data[i];
+					if (std::isnan(val))
+						throw StatisticsError("Digitize: Input data cannot contain NaN");
 					if (val < binEdges[0]) { indices[i] = -1; continue; }
 					if (val > binEdges[numBins]) { indices[i] = numBins; continue; }
 
@@ -573,11 +598,14 @@ namespace MML
 			{
 				if (numBins < 1)
 					throw StatisticsError("CreateUniformBinEdges: Number of bins must be at least 1");
+				if (!std::isfinite(minVal) || !std::isfinite(maxVal) || !(maxVal > minVal))
+					throw StatisticsError("CreateUniformBinEdges: Maximum must be greater than minimum");
 
 				Vector<Real> edges(numBins + 1);
 				Real width = (maxVal - minVal) / numBins;
-				for (int i = 0; i <= numBins; ++i)
+				for (int i = 0; i < numBins; ++i)
 					edges[i] = minVal + i * width;
+				edges[numBins] = maxVal;
 				return edges;
 			}
 
@@ -586,17 +614,19 @@ namespace MML
 			{
 				if (numBins < 1)
 					throw StatisticsError("CreateLogBinEdges: Number of bins must be at least 1");
-				if (minVal <= 0)
+				if (!(minVal > 0))
 					throw StatisticsError("CreateLogBinEdges: Minimum value must be positive");
-				if (maxVal <= minVal)
+				if (!std::isfinite(maxVal) || !(maxVal > minVal))
 					throw StatisticsError("CreateLogBinEdges: Maximum must be greater than minimum");
 
 				Vector<Real> edges(numBins + 1);
 				Real logMin = std::log10(minVal);
 				Real logMax = std::log10(maxVal);
 				Real logWidth = (logMax - logMin) / numBins;
-				for (int i = 0; i <= numBins; ++i)
-					edges[i] = std::pow(REAL(10.0), logMin + i * logWidth);
+				edges[0] = minVal;
+				edges[numBins] = maxVal;
+				for (int i = 1; i < numBins; ++i)
+					edges[i] = std::pow(static_cast<MML::Real>(10.0), logMin + i * logWidth);
 				return edges;
 			}
 

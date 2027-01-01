@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace MML::Optimization {
 
@@ -35,6 +36,11 @@ namespace MML::Optimization {
      * - Contraction: If reflection is bad, try a point between worst and centroid
      * - Shrink: If all else fails, shrink the simplex toward the best point
      * 
+     * Converges when both the function values at the vertices and the vertices themselves are
+     * close together, and a restart from the minimum found brings no improvement. Equal values
+     * alone are not enough: they also occur when the simplex lies around the minimum, and a
+     * simplex can collapse before it reaches the minimum.
+     * 
      * Standard coefficients:
      * - alpha = 1.0 (reflection coefficient)
      * - gamma = 2.0 (expansion coefficient)
@@ -51,7 +57,7 @@ namespace MML::Optimization {
 
 	private:
 		Real _ftol;	  // Fractional tolerance for convergence
-		int _maxIter; // Maximum number of function evaluations (also caps outer iterations)
+		int _maxIter; // Evaluation threshold checked between simplex iterations; also caps iterations
 		int _nfunc;	  // Number of function evaluations
 		int _ndim;	  // Problem dimension
 		int _mpts;	  // Number of simplex points (ndim + 1)
@@ -63,9 +69,9 @@ namespace MML::Optimization {
 		/**
          * @brief Construct Nelder-Mead optimizer
          * @param ftol Fractional convergence tolerance (default 1e-8)
-         * @param maxIter Maximum number of function evaluations (default 5000).
-         *                Note: this budget counts function evaluations, not simplex
-         *                iterations; each iteration performs 1-2+ evaluations.
+         * @param maxIter Evaluation threshold checked between iterations (default 5000);
+         *                also caps simplex iterations. Initialization and a started
+         *                iteration finish their batches, so evaluations may exceed it.
          */
 		NelderMead(Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance, int maxIter = 5000)
 			: _ftol(ftol)
@@ -80,6 +86,7 @@ namespace MML::Optimization {
 		int getMaxIter() const { return _maxIter; }
 		void setMaxIter(int maxIter) { _maxIter = maxIter; }
 
+		/// Attempted objective calls in the latest Minimize call, including throwing calls.
 		int getNumFuncEvals() const { return _nfunc; }
 
 		/**
@@ -107,7 +114,8 @@ namespace MML::Optimization {
          * Creates initial simplex by adding delta to each coordinate of start
          */
 		template<int N>
-		MultidimMinimizationResult Minimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, Real delta = 1.0) {
+		MultidimOptimizationResult Minimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, Real delta = 1.0) {
+			_nfunc = 0;
 			// Validate inputs
 			ValidateVectorFinite<N>(start, "NelderMead::Minimize starting point");
 			if (!std::isfinite(delta) || delta == 0.0)
@@ -132,7 +140,8 @@ namespace MML::Optimization {
          * Creates initial simplex by adding deltas[i] to coordinate i of start
          */
 		template<int N>
-		MultidimMinimizationResult Minimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, const Vector<Real>& deltas) {
+		MultidimOptimizationResult Minimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, const Vector<Real>& deltas) {
+			_nfunc = 0;
 			if (deltas.size() != N)
 				throw MultidimOptimizationError("Deltas vector dimension mismatch");
 
@@ -144,24 +153,14 @@ namespace MML::Optimization {
 						"] must be finite and non-zero");
 			}
 
-			// Create initial simplex: N+1 vertices
-			_ndim = N;
-			_mpts = N + 1;
-			_p = Matrix<Real>(_mpts, _ndim);
-			_y = Vector<Real>(_mpts);
-
-			// First vertex is the starting point
-			for (int j = 0; j < _ndim; ++j)
-				_p(0, j) = start[j];
-
-			// Other vertices: perturb one coordinate at a time
-			for (int i = 1; i <= _ndim; ++i) {
-				for (int j = 0; j < _ndim; ++j)
-					_p(i, j) = start[j];
-				_p(i, i - 1) += deltas[i - 1];
-			}
-
-			return MinimizeFromSimplex(func);
+			return MinimizeWithRestarts<N>(func, start, [&deltas](const VectorN<Real, N>& point) {
+				// The first vertex is the point, the others perturb one coordinate at a time
+				Matrix<Real> simplex(N + 1, N);
+				for (int i = 0; i <= N; ++i)
+					for (int j = 0; j < N; ++j)
+						simplex(i, j) = point[j] + (i == j + 1 ? deltas[j] : Real(0));
+				return simplex;
+			});
 		}
 
 		///////////////////////////////////////////////////////////////////////////
@@ -176,7 +175,8 @@ namespace MML::Optimization {
          * @throws MultidimOptimizationInputError if simplex contains NaN/Inf values
          */
 		template<int N>
-		MultidimMinimizationResult Minimize(const IScalarFunction<N>& func, const Matrix<Real>& simplex) {
+		MultidimOptimizationResult Minimize(const IScalarFunction<N>& func, const Matrix<Real>& simplex) {
+			_nfunc = 0;
 			if (simplex.rows() != N + 1 || simplex.cols() != N)
 				throw MultidimOptimizationError("Simplex dimensions invalid: expected " + std::to_string(N + 1) + " x " +
 												std::to_string(N));
@@ -190,26 +190,102 @@ namespace MML::Optimization {
 				}
 			}
 
+			VectorN<Real, N> start;
+			for (int j = 0; j < N; ++j)
+				start[j] = simplex(0, j);
+			return MinimizeWithRestarts<N>(func, start, [&](const VectorN<Real, N>& point) {
+				// The same simplex, moved to the point
+				Matrix<Real> moved(N + 1, N);
+				for (int i = 0; i <= N; ++i)
+					for (int j = 0; j < N; ++j)
+						moved(i, j) = simplex(i, j) + (point[j] - start[j]);
+				return moved;
+			});
+		}
+
+		/**
+         * @brief Minimize with a simplex that is created again around each minimum found
+         * @tparam N Dimension of the problem
+         * @param func Scalar function to minimize
+         * @param start Starting point
+         * @param createSimplex Function that returns the (N+1) x N simplex for a given point, which
+         *                      should be its first vertex
+         * @return Minimization result
+         */
+		template<int N, class CreateSimplex>
+		MultidimOptimizationResult MinimizeWithRestarts(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
+				CreateSimplex createSimplex) {
+			// Validate tolerance
+			ValidateMultidimTolerance(_ftol, "NelderMead");
+			if (_maxIter <= 0)
+				throw MultidimOptimizationInputError("NelderMead: maxIter must be positive");
+			_nfunc = 0;
 			_ndim = N;
 			_mpts = N + 1;
-			_p = simplex;
-			_y = Vector<Real>(_mpts);
 
-			return MinimizeFromSimplex(func);
+			AlgorithmTimer timer;
+			MultidimOptimizationResult result = MinimizeFromSimplex(func, createSimplex(start), 0);
+			while (result.converged) {
+				const MultidimOptimizationResult previous = result;
+				VectorN<Real, N> best;
+				for (int j = 0; j < N; ++j)
+					best[j] = previous.xmin[j];
+				result = MinimizeFromSimplex(func, createSimplex(best), previous.iterations);
+				const bool improved = MML::Real(2.0) * (previous.fmin - result.fmin) >
+					_ftol * (std::abs(previous.fmin) + std::abs(result.fmin) + ValueFloor());
+				if (!(result.fmin < previous.fmin)) {
+					result.xmin = previous.xmin;
+					result.fmin = previous.fmin;
+				}
+				if (!improved) break;
+			}
+			result.elapsed_time_ms = timer.elapsed_ms();
+			return result;
 		}
 
 	private:
 		///////////////////////////////////////////////////////////////////////////
 		///                   Core Nelder-Mead Algorithm                        ///
 		///////////////////////////////////////////////////////////////////////////
+		/// Added to the function values, so that a minimum with the value 0 can converge
+		static Real ValueFloor() { return std::max(Precision::EqualityTolerance, Precision::Eps); }
+
+		/// Whether all vertices are close to the best one
+		bool IsSimplexSmall(int ilo) const {
+			const Real tolerance = std::sqrt(_ftol);
+			for (int i = 0; i < _mpts; ++i)
+				for (int j = 0; j < _ndim; ++j)
+					if (std::abs(_p(i, j) - _p(ilo, j)) > tolerance * std::max(MML::Real(1.0), std::abs(_p(ilo, j))))
+						return false;
+			return true;
+		}
+
+		/// Whether the vertices are so close that rounding decides where the next ones go. The simplex
+		/// cannot get smaller then, even if the rounding errors of the function are above the tolerance.
+		bool IsSimplexAtResolution(int ilo) const {
+			for (int i = 0; i < _mpts; ++i)
+				for (int j = 0; j < _ndim; ++j)
+					if (std::abs(_p(i, j) - _p(ilo, j)) > 4 * Precision::Eps * std::abs(_p(ilo, j)))
+						return false;
+			return true;
+		}
+
 		template<int N>
-		MultidimMinimizationResult MinimizeFromSimplex(const IScalarFunction<N>& func) {
-			// Validate tolerance
-			ValidateMultidimTolerance(_ftol, "NelderMead");
-			if (_maxIter <= 0)
-				throw MultidimOptimizationInputError("NelderMead: maxIter must be positive");
-			
-			const Real tiny = std::max(Real(1.0e-10), std::numeric_limits<Real>::epsilon());
+		MultidimOptimizationResult MinimizeFromSimplex(const IScalarFunction<N>& func, const Matrix<Real>& simplex,
+				int firstIteration) {
+			_p = simplex;
+			_y = Vector<Real>(_mpts);
+
+			const Real tiny = ValueFloor();
+			const auto makeResult = [&](const Vector<Real>& point, Real value, int iterations, bool converged) {
+				MultidimOptimizationResult output(point, value, iterations, converged);
+				output.function_evaluations = _nfunc;
+				output.algorithm_name = "NelderMead";
+				const auto extremes = std::minmax_element(_y.begin(), _y.end());
+				output.achieved_tolerance =
+					static_cast<MML::Real>(2.0) * std::abs(*extremes.second - *extremes.first) / (std::abs(*extremes.second) + std::abs(*extremes.first) + tiny);
+				return output;
+			};
 			int ihi, ilo, inhi;
 			VectorN<Real, N> x;
 			Vector<Real> psum(_ndim);
@@ -218,16 +294,15 @@ namespace MML::Optimization {
 			for (int i = 0; i < _mpts; ++i) {
 				for (int j = 0; j < _ndim; ++j)
 					x[j] = _p(i, j);
-				_y[i] = func(x);
+				_y[i] = EvaluateObjective(func, x);
 				ValidateMultidimFunctionValue(_y[i], "NelderMead initial evaluation");
 			}
-			_nfunc = _mpts;
 
 			// Compute initial psum (sum of vertex coordinates)
 			GetPsum(psum);
 
 			// Main iteration loop
-			for (int iter = 0; iter < _maxIter; ++iter) {
+			for (int iter = firstIteration; iter < _maxIter; ++iter) {
 				// Find lowest (best), highest (worst), and next-highest
 				ilo = 0;
 				if (_y[0] > _y[1]) {
@@ -250,9 +325,9 @@ namespace MML::Optimization {
 				}
 
 				// Check convergence
-				Real rtol = 2.0 * std::abs(_y[ihi] - _y[ilo]) / (std::abs(_y[ihi]) + std::abs(_y[ilo]) + tiny);
+				Real rtol = MML::Real(2.0) * std::abs(_y[ihi] - _y[ilo]) / (std::abs(_y[ihi]) + std::abs(_y[ilo]) + tiny);
 
-				if (rtol < _ftol) {
+				if ((rtol < _ftol && IsSimplexSmall(ilo)) || IsSimplexAtResolution(ilo)) {
 					// Converged - swap best to position 0
 					std::swap(_y[0], _y[ilo]);
 					for (int j = 0; j < _ndim; ++j) {
@@ -264,7 +339,7 @@ namespace MML::Optimization {
 					for (int j = 0; j < _ndim; ++j)
 						result[j] = x[j];
 
-					return MultidimMinimizationResult(result, _y[0], _nfunc, true);
+					return makeResult(result, _y[0], iter, true);
 				}
 
 				// Check iteration limit
@@ -272,22 +347,19 @@ namespace MML::Optimization {
 					Vector<Real> result(_ndim);
 					for (int j = 0; j < _ndim; ++j)
 						result[j] = _p(ilo, j);
-					return MultidimMinimizationResult(result, _y[ilo], _nfunc, false);
+					return makeResult(result, _y[ilo], iter, false);
 				}
 
 				// Try reflection
 				Real ytry = Amotry<N>(psum, ihi, -ALPHA, func);
-				_nfunc++;
 
-				if (ytry <= _y[ilo]) {
+				if (ytry < _y[ilo]) {
 					// Reflection is better than best - try expansion
 					ytry = Amotry<N>(psum, ihi, GAMMA, func);
-					_nfunc++;
 				} else if (ytry >= _y[inhi]) {
 					// Reflection is worse than second-worst
 					Real ysave = _y[ihi];
 					ytry = Amotry<N>(psum, ihi, RHO, func);
-					_nfunc++;
 
 					if (ytry >= ysave) {
 						// Contraction failed - do shrink
@@ -297,10 +369,9 @@ namespace MML::Optimization {
 									_p(i, j) = SIGMA * (_p(i, j) + _p(ilo, j));
 									x[j] = _p(i, j);
 								}
-								_y[i] = func(x);
+								_y[i] = EvaluateObjective(func, x);
 							}
 						}
-						_nfunc += _ndim;
 						GetPsum(psum);
 					}
 				}
@@ -316,7 +387,7 @@ namespace MML::Optimization {
 			for (int j = 0; j < _ndim; ++j)
 				result[j] = _p(ilo_final, j);
 
-			return MultidimMinimizationResult(result, _y[ilo_final], _nfunc, false);
+			return makeResult(result, _y[ilo_final], _maxIter, false);
 		}
 
 		///////////////////////////////////////////////////////////////////////////
@@ -353,15 +424,23 @@ namespace MML::Optimization {
          * For fac = 0.5: contraction toward centroid
          */
 		template<int N>
+		Real EvaluateObjective(const IScalarFunction<N>& func, const VectorN<Real, N>& point) {
+			if (_nfunc == std::numeric_limits<int>::max())
+				throw MultidimOptimizationError("NelderMead: function evaluation counter overflow");
+			++_nfunc;
+			return func(point);
+		}
+
+		template<int N>
 		Real Amotry(Vector<Real>& psum, int ihi, Real fac, const IScalarFunction<N>& func) {
 			VectorN<Real, N> ptry;
-			Real fac1 = (1.0 - fac) / _ndim;
+			Real fac1 = (MML::Real(1.0) - fac) / _ndim;
 			Real fac2 = fac1 - fac;
 
 			for (int j = 0; j < _ndim; ++j)
 				ptry[j] = psum[j] * fac1 - _p(ihi, j) * fac2;
 
-			Real ytry = func(ptry);
+			Real ytry = EvaluateObjective(func, ptry);
 
 			if (ytry < _y[ihi]) {
 				// Accept the new point
@@ -389,8 +468,8 @@ namespace MML::Optimization {
      * @return Minimization result
      */
 	template<int N>
-	MultidimMinimizationResult NelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, Real delta = 1.0,
-												  Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance) {
+	MultidimOptimizationResult NelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, Real delta = 1.0,
+																								Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance) {
 		NelderMead optimizer(ftol);
 		return optimizer.Minimize(func, start, delta);
 	}
@@ -405,8 +484,8 @@ namespace MML::Optimization {
      * @return Minimization result
      */
 	template<int N>
-	MultidimMinimizationResult NelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, const Vector<Real>& deltas,
-												  Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance) {
+	MultidimOptimizationResult NelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, const Vector<Real>& deltas,
+																								Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance) {
 		NelderMead optimizer(ftol);
 		return optimizer.Minimize(func, start, deltas);
 	}
@@ -440,8 +519,8 @@ namespace MML::Optimization {
      * @return Maximization result (fmin is negated to give actual maximum value)
      */
 	template<int N>
-	MultidimMinimizationResult NelderMeadMaximize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, Real delta = 1.0,
-												  Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance) {
+	MultidimOptimizationResult NelderMeadMaximize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, Real delta = 1.0,
+																								Real ftol = PrecisionValues<Real>::OptimizationGradientTolerance) {
 		NegatedScalarFunction<N> negFunc(func);
 		NelderMead optimizer(ftol);
 		auto result = optimizer.Minimize(negFunc, start, delta);
@@ -462,19 +541,19 @@ namespace MML::Optimization {
      * @return Minimization result with enhanced diagnostics
      */
 	template<int N>
-	MultidimMinimizationResult NelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
-												  const MultidimOptimizationConfig& config) {
+	MultidimOptimizationResult NelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
+																								const MultidimOptimizationConfig& config) {
 		AlgorithmTimer timer;
 		NelderMead optimizer(config.tolerance, config.max_iterations);
-		MultidimMinimizationResult result = optimizer.Minimize(func, start, config.initial_delta);
-		
+		MultidimOptimizationResult result = optimizer.Minimize(func, start, config.initial_delta);
+
 		// Fill enhanced diagnostic fields
 		result.algorithm_name = "NelderMead";
 		result.elapsed_time_ms = timer.elapsed_ms();
 		result.function_evaluations = optimizer.getNumFuncEvals();
 		if (!result.converged) {
 			result.status = AlgorithmStatus::MaxIterationsExceeded;
-			result.error_message = "Nelder-Mead did not converge within " + std::to_string(config.max_iterations) + " iterations";
+			result.error_message = "Nelder-Mead did not converge within evaluation threshold/iteration cap " + std::to_string(config.max_iterations);
 		}
 		return result;
 	}
@@ -488,20 +567,20 @@ namespace MML::Optimization {
      * @return Maximization result with enhanced diagnostics (fmin is the maximum value)
      */
 	template<int N>
-	MultidimMinimizationResult NelderMeadMaximize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
-												  const MultidimOptimizationConfig& config) {
+	MultidimOptimizationResult NelderMeadMaximize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
+																								const MultidimOptimizationConfig& config) {
 		AlgorithmTimer timer;
 		NegatedScalarFunction<N> negFunc(func);
 		NelderMead optimizer(config.tolerance, config.max_iterations);
-		MultidimMinimizationResult result = optimizer.Minimize(negFunc, start, config.initial_delta);
-		
+		MultidimOptimizationResult result = optimizer.Minimize(negFunc, start, config.initial_delta);
+
 		result.fmin = -result.fmin; // Convert back to maximum value
 		result.algorithm_name = "NelderMead";
 		result.elapsed_time_ms = timer.elapsed_ms();
 		result.function_evaluations = optimizer.getNumFuncEvals();
 		if (!result.converged) {
 			result.status = AlgorithmStatus::MaxIterationsExceeded;
-			result.error_message = "Nelder-Mead did not converge within " + std::to_string(config.max_iterations) + " iterations";
+			result.error_message = "Nelder-Mead did not converge within evaluation threshold/iteration cap " + std::to_string(config.max_iterations);
 		}
 		return result;
 	}

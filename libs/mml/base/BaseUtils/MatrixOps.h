@@ -14,9 +14,12 @@
 #include <algorithm>
 #include <vector>
 #include <complex>
+#include <limits>
+#include <type_traits>
 
 #include <mml/MMLBase.h>
 #include <mml/MMLExceptions.h>
+#include <mml/MMLNumericValidation.h>
 #include <mml/base/Vector/Vector.h>
 #include <mml/base/Vector/VectorN.h>
 #include <mml/base/Matrix/Matrix.h>
@@ -27,6 +30,24 @@ namespace MML
 {
 	namespace Utils
 	{
+		namespace Detail
+		{
+			template<class Type>
+			int RectangularVectorExtent(const std::vector<Vector<Type>>& vectors)
+			{
+				if (vectors.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+					throw MatrixAllocationError("Matrix factory - vector count exceeds integer dimensions", -1, -1);
+				if (vectors.empty())
+					return 0;
+				const int extent = vectors.front().size();
+				for (const auto& vector : vectors)
+					if (vector.size() != extent)
+						throw MatrixDimensionError("Matrix factory - vectors must have equal lengths",
+							static_cast<int>(vectors.size()), extent, vector.size(), -1);
+				return extent;
+			}
+		}
+
 		// ============================================================================
 		// Creating Matrix from Vector
 		// ============================================================================
@@ -80,9 +101,10 @@ namespace MML
 		template<class Type> 
 		static Matrix<Type> MatrixFromVectorsInRows(const std::vector<Vector<Type>>& b)
 		{
-			Matrix<Type> ret((int)b.size(), (int)b[0].size());
-			for (int i = 0; i < b.size(); i++)
-				for (int j = 0; j < b[i].size(); j++)
+			const int extent = Detail::RectangularVectorExtent(b);
+			Matrix<Type> ret(static_cast<int>(b.size()), extent);
+			for (int i = 0; i < ret.rows(); i++)
+				for (int j = 0; j < extent; j++)
 					ret[i][j] = b[i][j];
 			return ret;
 		}
@@ -94,9 +116,10 @@ namespace MML
 		template<class Type> 
 		static Matrix<Type> MatrixFromVectorsInColumns(const std::vector<Vector<Type>>& b)
 		{
-			Matrix<Type> ret((int)b[0].size(), (int)b.size());
-			for (int i = 0; i < b.size(); i++)
-				for (int j = 0; j < b[i].size(); j++)
+			const int extent = Detail::RectangularVectorExtent(b);
+			Matrix<Type> ret(extent, static_cast<int>(b.size()));
+			for (int i = 0; i < ret.cols(); i++)
+				for (int j = 0; j < extent; j++)
 					ret[j][i] = b[i][j];
 			return ret;
 		}
@@ -185,7 +208,7 @@ namespace MML
 			if (orig.rows() != orig.cols())
 				throw MatrixDimensionError("MatrixDecompose - matrix must be square", orig.rows(), orig.cols(), -1, -1);
 
-			auto transp = orig.transpose();
+			auto transp = orig.Transposed();
 			outSym = (orig + transp) * 0.5;
 			outAntiSym = (orig - transp) * 0.5;
 		}
@@ -194,13 +217,18 @@ namespace MML
 		template<class Type>
 		Real MaxAbsDiff(const Matrix<Type>& left, const Matrix<Type>& right)
 		{
-			Real maximum = REAL(0.0);
+			Real maximum = static_cast<MML::Real>(0.0);
 			const int rows = std::min(left.rows(), right.rows());
 			const int cols = std::min(left.cols(), right.cols());
 			for (int row = 0; row < rows; ++row)
-				for (int col = 0; col < cols; ++col)
-					maximum = std::max(maximum,
-						static_cast<Real>(std::abs(left(row, col) - right(row, col))));
+				for (int col = 0; col < cols; ++col) {
+					if (!IsFiniteValue(left(row, col)) || !IsFiniteValue(right(row, col)))
+						throw NumericInputError("MaxAbsDiff - entries must be finite");
+					const Real difference = static_cast<Real>(std::abs(left(row, col) - right(row, col)));
+					if (!std::isfinite(difference))
+						throw NumericalMethodError("MaxAbsDiff - difference is not representable");
+					maximum = std::max(maximum, difference);
+				}
 			return maximum;
 		}
 
@@ -208,6 +236,10 @@ namespace MML
 		template<class Type>
 		Matrix<Type> SimilarityTransform(const Matrix<Type>& transformation, const Matrix<Type>& matrix)
 		{
+			if (matrix.rows() != matrix.cols() || transformation.rows() != matrix.rows() ||
+				transformation.cols() != matrix.cols())
+				throw MatrixDimensionError("SimilarityTransform - equal square dimensions required",
+					transformation.rows(), transformation.cols(), matrix.rows(), matrix.cols());
 			const int size = matrix.rows();
 			Matrix<Type> temporary(size, size);
 			Matrix<Type> result(size, size);
@@ -226,130 +258,169 @@ namespace MML
 		// Matrix Functions (Power Series)
 		// ============================================================================
 
-		/// @brief Computes matrix exponential exp(A) via power series.
-		/// @details exp(A) = I + A + A²/2! + A³/3! + ... (truncated at n terms)
+		namespace Detail
+		{
+			/// Number of halvings that bring the infinity norm of a floating-point matrix to at most 1/8,
+			/// where ten series terms already reach rounding error. Exact element types are not scaled.
+			template<class Type>
+			int MatrixSeriesHalvings(const Matrix<Type>& a)
+			{
+				if constexpr (std::is_floating_point_v<Type> || std::is_same_v<Type, std::complex<float>> ||
+					std::is_same_v<Type, std::complex<double>> || std::is_same_v<Type, std::complex<long double>>) {
+					Real norm = 0;
+					for (int i = 0; i < a.rows(); i++) {
+						Real rowSum = 0;
+						for (int j = 0; j < a.cols(); j++) {
+							if (!IsFiniteValue(a(i, j)))
+								throw NumericInputError("Matrix function - entries must be finite");
+							rowSum += static_cast<Real>(std::abs(a(i, j)));
+						}
+						norm = std::max(norm, rowSum);
+					}
+					if (!std::isfinite(norm))
+						throw NumericalMethodError("Matrix function - matrix norm is not representable");
+					int exponent = 0;
+					static_cast<void>(std::frexp(norm, &exponent));		// norm < 2^exponent
+					return norm > 0 ? std::max(0, exponent + 3) : 0;
+				}
+				else
+					return 0;
+			}
+
+			/// a / 2^halvings
+			template<class Type>
+			Matrix<Type> HalveMatrix(const Matrix<Type>& a, int halvings)
+			{
+				Matrix<Type> ret(a);
+				if constexpr (!std::is_integral_v<Type>)
+					for (int k = 0; k < halvings; k++)
+						ret = ret * Type(0.5);
+				return ret;
+			}
+
+			/// Truncated series with positive terms (sign = 1: sinh, cosh) or alternating terms (sign = -1: sin, cos)
+			/// up to degree n of a small matrix, followed by the double-angle formulas.
+			template<class Type>
+			void MatrixSineCosine(const Matrix<Type>& a, int n, int sign, Matrix<Type>& sine, Matrix<Type>& cosine)
+			{
+				const int halvings = MatrixSeriesHalvings(a);
+				const Matrix<Type> x = halvings > 0 ? HalveMatrix(a, halvings) : a;
+				sine = Matrix<Type>(a.rows(), a.cols());
+				cosine = Matrix<Type>(a.rows(), a.cols());
+				cosine.SetIdentity();
+
+				Matrix<Type> power(x);
+				Type fact = Type(1);
+				for (int i = 1; i <= n; i++) {
+					fact *= ScalarDetail::ScalarFromInteger<Type>(i);
+					const bool negative = sign < 0 && (i / 2) % 2 == 1;
+					const Matrix<Type> term = negative ? Type(-1) * power / fact : power / fact;
+					if (i % 2 == 1)
+						sine += term;
+					else
+						cosine += term;
+					if (i < n)
+						power = power * x;
+				}
+
+				Matrix<Type> identity(a.rows(), a.cols());
+				identity.SetIdentity();
+				for (int k = 0; k < halvings; k++) {
+					// c - 1 = (sign) 2 s² avoids squaring the rounding error of a cosine close to 1
+					const Matrix<Type> square = sine * sine * Type(2);
+					sine = sine * cosine * Type(2);
+					cosine = sign < 0 ? identity - square : identity + square;
+				}
+			}
+		}
+
+		/// @brief Computes matrix exponential exp(A) via scaling, power series and repeated squaring.
+		/// @details exp(A) = (exp(A / 2^s))^(2^s), with exp(X) = I + X + X²/2! + ... (truncated at degree n).
+		/// Halving A until its norm is at most 1/8 makes ten terms enough for any A. Matrices of
+		/// exact element types (e.g. rationals) are not scaled and give the truncated series itself.
 		/// @tparam Type Element type
 		/// @param a Square matrix
-		/// @param n Number of terms in series expansion (default 10)
+		/// @param n Degree at which the series is truncated (default 10)
 		/// @return Matrix exponential exp(A)
 		template<class Type> 
 		static Matrix<Type> Exp(const Matrix<Type>& a, int n = 10)
 		{
+			const int halvings = Detail::MatrixSeriesHalvings(a);
+			const Matrix<Type> x = halvings > 0 ? Detail::HalveMatrix(a, halvings) : a;
 			Matrix<Type> ret(a.rows(), a.cols());
-			Matrix<Type> a_pow_n(a);
+			Matrix<Type> power(x);
 
-			double fact = 1.0;
-			ret.MakeUnitMatrix();
+			Type fact = Type(1);
+			ret.SetIdentity();
 
 			for (int i = 1; i <= n; i++)
 			{
-				fact *= (double)i;
-				ret += a_pow_n / fact;
+				fact *= ScalarDetail::ScalarFromInteger<Type>(i);
+				ret += power / fact;
 
-				a_pow_n = a_pow_n * a;
+				if (i < n)
+					power = power * x;
 			}
+			for (int k = 0; k < halvings; k++)
+				ret = ret * ret;
 
 			return ret;
 		}
 
-		/// @brief Computes matrix sine sin(A) via power series.
-		/// @details sin(A) = A - A³/3! + A⁵/5! - ... (odd powers, alternating signs)
+		/// @brief Computes matrix sine sin(A).
+		/// @details Power series sin(A) = A - A³/3! + A⁵/5! - ... (truncated at degree n), applied after
+		/// halving A as in Exp and followed by the double-angle formulas.
 		/// @tparam Type Element type
 		/// @param a Square matrix
-		/// @param n Number of terms in series expansion (default 10)
-		/// @return Matrix sine sin(A)
+		/// @param n Degree at which the series is truncated (default 10)
 		template<class Type> 
 		static Matrix<Type> Sin(const Matrix<Type>& a, int n = 10)
 		{
-			Matrix<Type> ret(a.rows(), a.cols());		// initialized to zero matrix!
-			Matrix<Type> a_pow_n(a);
-			
-			double fact = 1.0;
-			
-			for (int i = 1; i <= n; i += 2)
-			{
-				ret += a_pow_n / fact;
-				
-				a_pow_n = (-1.0) * a_pow_n * a * a;
-				fact *= (double)(i + 1) * (i + 2);
-			}
-			return ret;
+			Matrix<Type> sine, cosine;
+			Detail::MatrixSineCosine(a, n, -1, sine, cosine);
+			return sine;
 		}
 
-		/// @brief Computes matrix cosine cos(A) via power series.
-		/// @details cos(A) = I - A²/2! + A⁴/4! - ... (even powers, alternating signs)
+		/// @brief Computes matrix cosine cos(A).
+		/// @details Power series cos(A) = I - A²/2! + A⁴/4! - ... (truncated at degree n), applied after
+		/// halving A as in Exp and followed by the double-angle formulas.
 		/// @tparam Type Element type
 		/// @param a Square matrix
-		/// @param n Number of terms in series expansion (default 10)
-		/// @return Matrix cosine cos(A)
+		/// @param n Degree at which the series is truncated (default 10)
 		template<class Type> 
 		static Matrix<Type> Cos(const Matrix<Type>& a, int n = 10)
 		{
-			Matrix<Type> ret(a.rows(), a.cols());
-			Matrix<Type> a_pow_n(a.rows(), a.cols());
-
-			double fact = 1.0;
-			ret.MakeUnitMatrix();
-			a_pow_n.MakeUnitMatrix();
-
-			for (int i = 1; i <= n; i+=2)
-			{
-				a_pow_n = (-1.0) * a_pow_n * a * a;
-				fact *= (double)(i) * (i + 1);
-
-				ret += a_pow_n / fact;
-			}
-			return ret;
+			Matrix<Type> sine, cosine;
+			Detail::MatrixSineCosine(a, n, -1, sine, cosine);
+			return cosine;
 		}
 
-		/// @brief Matrix hyperbolic sine: sinh(A) = (exp(A) - exp(-A)) / 2
-		/// Power series: sinh(A) = A + A³/3! + A⁵/5! + ...
+		/// @brief Computes matrix hyperbolic sine sinh(A) = (exp(A) - exp(-A)) / 2.
+		/// @details Power series sinh(A) = A + A³/3! + A⁵/5! + ... (truncated at degree n), applied after
+		/// halving A as in Exp and followed by the double-angle formulas.
+		/// @tparam Type Element type
 		/// @param a Square matrix
-		/// @param n Number of terms in series expansion
-		/// @return Matrix sinh(A)
+		/// @param n Degree at which the series is truncated (default 10)
 		template<class Type> 
 		static Matrix<Type> Sinh(const Matrix<Type>& a, int n = 10)
 		{
-			Matrix<Type> ret(a.rows(), a.cols());		// initialized to zero matrix
-			Matrix<Type> a_pow_n(a);
-			
-			double fact = 1.0;
-			
-			// sinh(x) = x + x³/3! + x⁵/5! + ... (odd powers, all positive)
-			for (int i = 1; i <= n; i += 2)
-			{
-				ret += a_pow_n / fact;
-				
-				a_pow_n = a_pow_n * a * a;  // Next odd power
-				fact *= (double)(i + 1) * (i + 2);
-			}
-			return ret;
+			Matrix<Type> sine, cosine;
+			Detail::MatrixSineCosine(a, n, 1, sine, cosine);
+			return sine;
 		}
 
-		/// @brief Matrix hyperbolic cosine: cosh(A) = (exp(A) + exp(-A)) / 2
-		/// Power series: cosh(A) = I + A²/2! + A⁴/4! + ...
+		/// @brief Computes matrix hyperbolic cosine cosh(A) = (exp(A) + exp(-A)) / 2.
+		/// @details Power series cosh(A) = I + A²/2! + A⁴/4! + ... (truncated at degree n), applied after
+		/// halving A as in Exp and followed by the double-angle formulas.
+		/// @tparam Type Element type
 		/// @param a Square matrix
-		/// @param n Number of terms in series expansion
-		/// @return Matrix cosh(A)
+		/// @param n Degree at which the series is truncated (default 10)
 		template<class Type> 
 		static Matrix<Type> Cosh(const Matrix<Type>& a, int n = 10)
 		{
-			Matrix<Type> ret(a.rows(), a.cols());
-			Matrix<Type> a_pow_n(a.rows(), a.cols());
-
-			double fact = 1.0;
-			ret.MakeUnitMatrix();
-			a_pow_n.MakeUnitMatrix();
-
-			// cosh(x) = 1 + x²/2! + x⁴/4! + ... (even powers, all positive)
-			for (int i = 2; i <= n; i += 2)
-			{
-				a_pow_n = a_pow_n * a * a;  // Next even power
-				fact *= (double)(i - 1) * i;
-
-				ret += a_pow_n / fact;
-			}
-			return ret;
+			Matrix<Type> sine, cosine;
+			Detail::MatrixSineCosine(a, n, 1, sine, cosine);
+			return cosine;
 		}
 
 		// ============================================================================
@@ -359,7 +430,7 @@ namespace MML
 		/// @brief Extracts real part of complex matrix.
 		/// @param a Complex matrix
 		/// @return Real matrix with a[i][j].real()
-		static Matrix<Real> GetRealPart(const Matrix<Complex>& a)
+		static inline Matrix<Real> GetRealPart(const Matrix<Complex>& a)
 		{
 			Matrix<Real> ret(a.rows(), a.cols());
 
@@ -374,7 +445,7 @@ namespace MML
 		/// @brief Extracts imaginary part of complex matrix.
 		/// @param a Complex matrix
 		/// @return Real matrix with a[i][j].imag()
-		static Matrix<Real> GetImagPart(const Matrix<Complex>& a)
+		static inline Matrix<Real> GetImagPart(const Matrix<Complex>& a)
 		{
 			Matrix<Real> ret(a.rows(), a.cols());
 
@@ -390,7 +461,7 @@ namespace MML
 		/// @details Result[j][i] = conj(mat[i][j])
 		/// @param mat Complex matrix
 		/// @return Conjugate transpose matrix
-		static Matrix<Complex> GetConjugateTranspose(const Matrix<Complex>& mat)
+		static inline Matrix<Complex> GetConjugateTranspose(const Matrix<Complex>& mat)
 		{
 			Matrix<Complex> ret(mat.cols(), mat.rows());
 
@@ -404,7 +475,7 @@ namespace MML
 		/// @brief Creates complex matrix from real matrix (zero imaginary parts).
 		/// @param mat Real matrix
 		/// @return Complex matrix with mat[i][j] + 0i
-		static Matrix<Complex> CmplxMatFromRealMat(const Matrix<Real>& mat)
+		static inline Matrix<Complex> CmplxMatFromRealMat(const Matrix<Real>& mat)
 		{
 			Matrix<Complex> mat_cmplx(mat.rows(), mat.cols());
 
@@ -418,7 +489,7 @@ namespace MML
 		/// @brief Tests if complex matrix has all real entries (zero imaginary parts).
 		/// @param mat Complex matrix
 		/// @return True if all imaginary parts are exactly zero
-		static bool IsComplexMatReal(const Matrix<Complex>& mat)
+		static inline bool IsComplexMatReal(const Matrix<Complex>& mat)
 		{
 			for (int i = 0; i < mat.rows(); i++)
 				for (int j = 0; j < mat.cols(); j++)
@@ -428,10 +499,43 @@ namespace MML
 			return true;
 		}
 
+		namespace Detail
+		{
+			template<class TVector, class BasisComponent>
+			bool OrthonormalizeColumn(TVector& vector, int basisCount, BasisComponent basisComponent, Real tolerance)
+			{
+				Real scale = 0;
+				for (int row = 0; row < vector.size(); ++row) {
+					ValidateFinite(vector[row], "GramSchmidt input");
+					scale = std::max(scale, std::abs(vector[row]));
+				}
+				if (scale == 0)
+					return false;
+				for (int row = 0; row < vector.size(); ++row)
+					vector[row] /= scale;
+				const Real inputNorm = vector.NormL2();
+				// Two-pass MGS; see Bjorck, Numerical Methods for Least Squares Problems.
+				for (int pass = 0; pass < 2; ++pass)
+					for (int previous = 0; previous < basisCount; ++previous) {
+						Real projection = 0;
+						for (int row = 0; row < vector.size(); ++row)
+							projection += vector[row] * basisComponent(previous, row);
+						for (int row = 0; row < vector.size(); ++row)
+							vector[row] -= projection * basisComponent(previous, row);
+					}
+				const Real norm = vector.NormL2();
+				if (IsNegligibleRelativeTo(norm, inputNorm, tolerance))
+					return false;
+				for (int row = 0; row < vector.size(); ++row)
+					vector[row] /= norm;
+				return true;
+			}
+		}
 	} // namespace Utils
 
-	inline Matrix<Real> GramSchmidt(const Matrix<Real>& matrix, Real tolerance = REAL(1e-12))
+	inline Matrix<Real> GramSchmidt(const Matrix<Real>& matrix, Real tolerance = Precision::LinearDependenceTolerance)
 	{
+		ValidateTolerance(tolerance, "GramSchmidt");
 		const int rows = matrix.rows();
 		const int cols = matrix.cols();
 		Matrix<Real> result(rows, cols);
@@ -439,34 +543,28 @@ namespace MML
 			Vector<Real> vector(rows);
 			for (int row = 0; row < rows; ++row)
 				vector[row] = matrix(row, col);
-			for (int previous = 0; previous < col; ++previous) {
-				Real projection = REAL(0.0);
+			if (Utils::Detail::OrthonormalizeColumn(vector, col,
+				[&](int previous, int row) { return result(row, previous); }, tolerance))
 				for (int row = 0; row < rows; ++row)
-					projection += vector[row] * result(row, previous);
-				for (int row = 0; row < rows; ++row)
-					vector[row] -= projection * result(row, previous);
-			}
-			const Real norm = vector.NormL2();
-			if (norm >= tolerance)
-				for (int row = 0; row < rows; ++row)
-					result(row, col) = vector[row] / norm;
+					result(row, col) = vector[row];
 		}
 		return result;
 	}
 
 	template<int N>
 	std::vector<VectorN<Real, N>> GramSchmidtVectors(
-			const std::vector<VectorN<Real, N>>& vectors, Real tolerance = REAL(1e-12))
+			const std::vector<VectorN<Real, N>>& vectors, Real tolerance = Precision::LinearDependenceTolerance)
 	{
+		ValidateTolerance(tolerance, "GramSchmidtVectors");
+		if (vectors.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+			throw ArgumentError("GramSchmidtVectors - vector count exceeds integer dimensions");
 		std::vector<VectorN<Real, N>> result;
 		result.reserve(vectors.size());
 		for (const auto& input : vectors) {
 			VectorN<Real, N> vector = input;
-			for (const auto& basis : result)
-				vector = vector - Utils::ScalarProduct<N>(vector, basis) * basis;
-			const Real norm = vector.NormL2();
-			if (norm >= tolerance)
-				result.push_back(vector / norm);
+			if (Utils::Detail::OrthonormalizeColumn(vector, static_cast<int>(result.size()),
+				[&](int previous, int row) { return result[previous][row]; }, tolerance))
+				result.push_back(vector);
 		}
 		return result;
 	}
@@ -476,11 +574,16 @@ namespace MML
 			const std::vector<VectorN<Real, N>>& vectors,
 			Real tolerance = Precision::OrthogonalityTolerance)
 	{
+		if (!std::isfinite(tolerance) || tolerance < 0)
+			return false;
 		for (size_t left = 0; left < vectors.size(); ++left) {
-			if (std::abs(vectors[left].NormL2() - REAL(1.0)) > tolerance)
+			for (int component = 0; component < N; ++component)
+				if (!std::isfinite(vectors[left][component]))
+					return false;
+			if (!(std::abs(vectors[left].NormL2() - static_cast<MML::Real>(1.0)) <= tolerance))
 				return false;
 			for (size_t right = left + 1; right < vectors.size(); ++right)
-				if (std::abs(Utils::ScalarProduct<N>(vectors[left], vectors[right])) > tolerance)
+				if (!(std::abs(Utils::ScalarProduct<N>(vectors[left], vectors[right])) <= tolerance))
 					return false;
 		}
 		return true;
@@ -488,4 +591,3 @@ namespace MML
 } // namespace MML
 
 #endif // MML_MATRIX_OPS_H
-

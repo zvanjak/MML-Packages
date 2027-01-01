@@ -3,7 +3,7 @@
 ///                                                                                   ///
 ///  File:        Spectrum.h                                                          ///
 ///  Description: Power spectrum estimation and spectral analysis                     ///
-///               Periodogram, Welch's method, and spectral density estimation        ///
+///               Window-normalized periodograms, Welch averaging, and STFT            ///
 ///                                                                                   ///
 ///  Copyright:   (c) 2024-2026 Zvonimir Vanjak                                       ///
 ///  License:     MIT License (see LICENSE.md)                    ///
@@ -14,6 +14,7 @@
 #if !defined MML_SPECTRUM_H
 #define MML_SPECTRUM_H
 
+#include <mml/MMLExceptions.h>
 #include "mml/mml_export.h"
 
 #include "base/Vector/Vector.h"
@@ -21,6 +22,7 @@
 
 #include <mml/algorithms/Fourier/Fourier.h>
 #include <mml/algorithms/Fourier/FourierRealFFT.h>
+#include <mml/algorithms/Fourier/FourierSpectrum.h>
 #include <mml/algorithms/Fourier/FourierWindowing.h>
 
 #include <cmath>
@@ -29,14 +31,14 @@
 namespace MML::Fourier 
 {
 	///////////////////////////////////////////////////////////////////////////////////////////
-	// PowerSpectrum - Power spectral density estimation
+	// PowerSpectrum - Window-normalized, undoubled nonnegative-frequency periodograms
 	//
 	// PURPOSE:
 	//   Compute power spectrum (squared magnitude of FFT) for signal analysis.
 	//   Estimates how signal power distributes across frequency components.
 	//
 	// METHODS:
-	//   1. Periodogram: Direct FFT -> |X[k]|² / N
+	//   1. Periodogram: |FFT(x*w)[k]|² / sum(w[n]²), not density per Hz
 	//   2. Welch: Averaged periodogram with overlapping segments (reduces variance)
 	//
 	// APPLICATIONS:
@@ -58,12 +60,13 @@ namespace MML::Fourier
 		//            If empty, Hann window of data.size() is used
 		//
 		// OUTPUT:
-		//   - Power spectrum: P[k] = |X[k]|² / N
+		//   - Window-normalized periodogram: P[k] = |Xw[k]|² / sum(w[n]²)
 		//   - Length: N/2 + 1 (DC to Nyquist frequency)
 		//
 		// NOTES:
 		//   - Returns only positive frequencies (real signal -> symmetric spectrum)
 		//   - DC component at index 0, Nyquist at index N/2
+//   - Interior bins are NOT doubled; output is NOT density per Hz
 		//   - For two-sided spectrum, use FFT directly
 		///////////////////////////////////////////////////////////////////////////////////////////
 		static Vector<Real> Compute(const Vector<Real>& data, const Vector<Real>& window = Vector<Real>());
@@ -99,41 +102,6 @@ namespace MML::Fourier
 		static Vector<Real> Welch(const Vector<Real>& data, int segmentSize, int overlap, const Vector<Real>& window = Vector<Real>());
 
 		///////////////////////////////////////////////////////////////////////////////////////////
-		// FrequencyAxis - Generate frequency axis for power spectrum
-		//
-		// INPUT:
-		//   - n: FFT size (number of time-domain samples)
-		//   - sampleRate: Sampling rate in Hz
-		//
-		// OUTPUT:
-		//   - Frequency values in Hz for each bin
-		//   - Length: n/2 + 1 (DC to Nyquist)
-		//
-		// NOTES:
-		//   - Frequency resolution: Δf = sampleRate / n
-		//   - Nyquist frequency: fₙ = sampleRate / 2
-		//   - Frequencies: [0, Δf, 2Δf, ..., fₙ]
-		//
-		// EXAMPLE:
-		//   auto freqs = PowerSpectrum::FrequencyAxis(1024, 44100);
-		//   // freqs[0] = 0 Hz, freqs[512] = 22050 Hz (Nyquist)
-		///////////////////////////////////////////////////////////////////////////////////////////
-		static Vector<Real> FrequencyAxis(int n, Real sampleRate) {
-			FourierValidation::ValidatePositiveSize(n, "n", "PowerSpectrum::FrequencyAxis");
-			FourierValidation::ValidatePositive(sampleRate, "sampleRate", "PowerSpectrum::FrequencyAxis");
-
-			int halfN = n / 2 + 1;
-			Vector<Real> freqs(halfN);
-			Real df = sampleRate / n;
-
-			for (int i = 0; i < halfN; i++) {
-				freqs[i] = i * df;
-			}
-
-			return freqs;
-		}
-
-		///////////////////////////////////////////////////////////////////////////////////////////
 		// ToDB - Convert power to decibels
 		//
 		// INPUT:
@@ -147,7 +115,7 @@ namespace MML::Fourier
 		//   - Common references:
 		//     * 1.0 for normalized power
 		//     * Maximum power value for relative dB
-		//   - Zero/negative values clamped to -∞ dB (in practice, very negative value)
+		//   - Zero/negative values map to -200 dB; positive values are not floored
 		///////////////////////////////////////////////////////////////////////////////////////////
 		static Vector<Real> ToDB(const Vector<Real>& power, Real reference = 1.0) {
 			FourierValidation::ValidatePositive(reference, "reference", "PowerSpectrum::ToDB");
@@ -232,8 +200,7 @@ namespace MML::Fourier
 
 			for (int i = 0; i < numFrames; i++) {
 				for (int j = 0; j < numFreqs; j++) {
-					Real mag = std::abs(stft(i, j));
-					power(i, j) = mag * mag;
+					power(i, j) = std::norm(stft(i, j));
 				}
 			}
 
@@ -249,7 +216,7 @@ namespace MML::Fourier
 		//   - sampleRate: Sampling rate in Hz
 		//
 		// OUTPUT:
-		//   - Time values in seconds for each frame center
+		//   - Time values in seconds for each frame start
 		///////////////////////////////////////////////////////////////////////////////////////////
 		static Vector<Real> TimeAxis(int numFrames, int hopSize, Real sampleRate) {
 			FourierValidation::ValidatePositiveSize(numFrames, "numFrames", "Spectrogram::TimeAxis");

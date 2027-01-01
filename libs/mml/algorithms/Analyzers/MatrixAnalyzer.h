@@ -17,8 +17,6 @@
 #include <deque>
 #include <exception>
 #include <optional>
-#include <sstream>
-#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -36,6 +34,9 @@ namespace MML
 		explicit MatrixAnalyzer(const Matrix<Scalar>& matrix) : _matrix(matrix) {}
 		explicit MatrixAnalyzer(Matrix<Scalar>&& matrix) : _matrix(std::move(matrix)) {}
 
+		const Matrix<Scalar>& getMatrix() const noexcept { return _matrix; }
+		/// @deprecated Use getMatrix() (CONTRACT_POLICY section 11: accessors are getX()).
+		[[deprecated("use getMatrix()")]]
 		const Matrix<Scalar>& GetMatrix() const noexcept { return _matrix; }
 
 		int Rows() const noexcept { return MatrixAlg::Rows(_matrix); }
@@ -94,7 +95,7 @@ namespace MML
 
 		Scalar Determinant() const { return MatrixAlg::Determinant(_matrix); }
 		Matrix<Scalar> Inverse() const { return MatrixAlg::Inverse(_matrix); }
-		int RankGaussian(Magnitude tolerance = static_cast<Magnitude>(Defaults::RankAlgEPS)) const {
+		int RankGaussian(Magnitude tolerance = static_cast<Magnitude>(Precision::RankAlgEPS)) const {
 			return MatrixAlg::RankGaussian(_matrix, tolerance);
 		}
 		MatrixAlg::FaddeevLeVerrierResult<Scalar> FaddeevLeVerrier() const {
@@ -197,7 +198,9 @@ namespace MML
 		Vector<MatrixAlg::MatrixComplexScalar<Scalar>> Eigenvalues(
 				Magnitude tolerance = PrecisionValues<Magnitude>::EigenSolverConvergenceTolerance,
 				int maxIterations = 1000) const {
-			return Eigensystem(tolerance, maxIterations).eigenvalues;
+			const auto& result = Eigensystem(tolerance, maxIterations);
+			MatrixAlg::Detail::RequireUsableEigensystem(result, "MatrixAnalyzer::Eigenvalues");
+			return result.eigenvalues;
 		}
 
 		const MatrixAlg::SelfAdjointEigensystemResult<Scalar>& SymmetricEigensystem(
@@ -212,7 +215,9 @@ namespace MML
 		Vector<Magnitude> SymmetricEigenvalues(
 				Magnitude tolerance = PrecisionValues<Magnitude>::EigenSolverConvergenceTolerance,
 				int maxIterations = 100) const requires MMLReal<Scalar> {
-			return SymmetricEigensystem(tolerance, maxIterations).eigenvalues;
+			const auto& result = SymmetricEigensystem(tolerance, maxIterations);
+			MatrixAlg::Detail::RequireUsableEigensystem(result, "MatrixAnalyzer::SymmetricEigenvalues");
+			return result.eigenvalues;
 		}
 
 		const MatrixAlg::SelfAdjointEigensystemResult<Scalar>& HermitianEigensystem(
@@ -227,14 +232,18 @@ namespace MML
 		Vector<Magnitude> HermitianEigenvalues(
 				Magnitude tolerance = PrecisionValues<Magnitude>::EigenSolverConvergenceTolerance,
 				int maxIterations = 100) const requires MMLComplex<Scalar> {
-			return HermitianEigensystem(tolerance, maxIterations).eigenvalues;
+			const auto& result = HermitianEigensystem(tolerance, maxIterations);
+			MatrixAlg::Detail::RequireUsableEigensystem(result, "MatrixAnalyzer::HermitianEigenvalues");
+			return result.eigenvalues;
 		}
 
 		Magnitude SpectralRadius(
 				Magnitude tolerance = PrecisionValues<Magnitude>::EigenSolverConvergenceTolerance,
 				int maxIterations = 1000) const {
+			const auto& result = Eigensystem(tolerance, maxIterations);
+			MatrixAlg::Detail::RequireUsableEigensystem(result, "MatrixAnalyzer::SpectralRadius");
 			Magnitude maximum{};
-			for (const auto& eigenvalue : Eigensystem(tolerance, maxIterations).eigenvalues)
+			for (const auto& eigenvalue : result.eigenvalues)
 				maximum = std::max(maximum, static_cast<Magnitude>(std::abs(eigenvalue)));
 			return maximum;
 		}
@@ -242,7 +251,9 @@ namespace MML
 		bool HasComplexEigenvalues(
 				Magnitude tolerance = PrecisionValues<Magnitude>::EigenSolverConvergenceTolerance,
 				int maxIterations = 1000) const {
-			for (const auto& eigenvalue : Eigensystem(tolerance, maxIterations).eigenvalues)
+			const auto& result = Eigensystem(tolerance, maxIterations);
+			MatrixAlg::Detail::RequireUsableEigensystem(result, "MatrixAnalyzer::HasComplexEigenvalues");
+			for (const auto& eigenvalue : result.eigenvalues)
 				if (std::abs(eigenvalue.imag()) > tolerance)
 					return true;
 			return false;
@@ -279,7 +290,6 @@ namespace MML
 			result.expectedDigitsLost = MatrixAlg::Detail::DigitsLostFromConditionNumber(result.conditionNumber);
 			if (IsSelfAdjointResult(result))
 				result.definiteness = ClassifyAcceptedSelfAdjointDefiniteness(symmetryTolerance, definitenessTolerance);
-			result.report = GenerateReport(result);
 			return result;
 		}
 
@@ -325,16 +335,6 @@ namespace MML
 				cache.push_back({key, std::nullopt, std::current_exception()});
 				std::rethrow_exception(cache.back().error);
 			}
-		}
-
-		static std::string GenerateReport(const MatrixAlg::MatrixAnalysis<Scalar>& analysis) {
-			std::ostringstream report;
-			report << "Matrix: " << analysis.rows << 'x' << analysis.cols << '\n';
-			report << "Rank: " << analysis.rank << ", nullity: " << analysis.nullity << '\n';
-			report << "Condition number: " << analysis.conditionNumber << '\n';
-			if (analysis.definiteness.has_value())
-				report << "Definiteness: " << static_cast<int>(*analysis.definiteness) << '\n';
-			return report.str();
 		}
 
 		bool IsSelfAdjoint(ComparisonTolerance tolerance) const {

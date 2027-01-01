@@ -371,4 +371,4 @@ The test suite includes several standard benchmark functions:
 ## See Also
 
 - [Simulated annealing demo](../../docs_demos/optimization/docs_demo_simulated_annealing.cpp) - Continuous-variable alternative
-- [Optimization package README](../../src/optimization/README.md) - Shared problem and algorithm policies
+- [Optimization package README](../README_Optimization.md) - Shared problem and algorithm policies

@@ -24,11 +24,20 @@
 #include <cmath>
 #include <complex>
 #include <string>
+#include <utility>
 
 namespace MML::MatrixAlg
 {
 	namespace Detail
 	{
+		template<typename Result>
+		void RequireUsableEigensystem(const Result& result, const char* operation)
+		{
+			if (!result.converged || !IsUsable(result.status))
+				throw MatrixNumericalError(std::string(operation) + " - " + to_string(result.status) +
+					(result.errorMessage.empty() ? "" : ": " + result.errorMessage));
+		}
+
 		template<MMLScalar Scalar>
 		MatrixMagnitude<Scalar> MaximumEigenResidual(
 				const Matrix<Scalar>& matrix,
@@ -41,12 +50,26 @@ namespace MML::MatrixAlg
 			for (int row = 0; row < matrix.rows(); ++row)
 				for (int col = 0; col < matrix.cols(); ++col)
 					matrixNorm = std::hypot(matrixNorm, static_cast<Magnitude>(std::abs(matrix(row, col))));
+			if (!std::isfinite(matrixNorm))
+				throw MatrixNumericalError("Eigensystem - non-finite matrix norm in residual validation");
 
 			Magnitude maximum{};
 			for (int eigenIndex = 0; eigenIndex < matrix.rows(); ++eigenIndex)
 			{
-				Magnitude residual{};
+				if (!std::isfinite(eigenvalues[eigenIndex].real()) || !std::isfinite(eigenvalues[eigenIndex].imag()))
+					throw MatrixNumericalError("Eigensystem - non-finite eigenvalue at column " + std::to_string(eigenIndex));
 				Magnitude vectorNorm{};
+				for (int row = 0; row < matrix.rows(); ++row)
+					vectorNorm = std::hypot(vectorNorm,
+						static_cast<Magnitude>(std::abs(eigenvectors(row, eigenIndex))));
+				if (!std::isfinite(vectorNorm) || vectorNorm == Magnitude{})
+					throw MatrixNumericalError("Eigensystem - zero or non-finite eigenvector norm at column " +
+						std::to_string(eigenIndex));
+				const Magnitude denominator = matrixNorm > Magnitude{} ? matrixNorm * vectorNorm : Magnitude{1};
+				if (!std::isfinite(denominator))
+					throw MatrixNumericalError("Eigensystem - non-finite residual denominator at column " +
+						std::to_string(eigenIndex));
+				Magnitude residual{};
 				for (int row = 0; row < matrix.rows(); ++row)
 				{
 					ComplexScalar product{};
@@ -54,12 +77,36 @@ namespace MML::MatrixAlg
 						product += static_cast<ComplexScalar>(matrix(row, col)) * eigenvectors(col, eigenIndex);
 					residual = std::hypot(residual, static_cast<Magnitude>(
 						std::abs(product - eigenvalues[eigenIndex] * eigenvectors(row, eigenIndex))));
-					vectorNorm = std::hypot(vectorNorm,
-						static_cast<Magnitude>(std::abs(eigenvectors(row, eigenIndex))));
 				}
-				maximum = std::max(maximum, residual / std::max(Magnitude{1}, matrixNorm * vectorNorm));
+				if (!std::isfinite(residual))
+					throw MatrixNumericalError("Eigensystem - non-finite eigenpair residual at column " +
+						std::to_string(eigenIndex));
+				maximum = std::max(maximum, residual / denominator);
 			}
 			return maximum;
+		}
+
+		template<MMLScalar Scalar, typename Result>
+		void SetEigenResidual(
+				const Matrix<Scalar>& matrix,
+				const Vector<MatrixComplexScalar<Scalar>>& eigenvalues,
+				const Matrix<MatrixComplexScalar<Scalar>>& eigenvectors,
+				Result& result)
+		{
+			try
+			{
+				result.maxResidual = MaximumEigenResidual(matrix, eigenvalues, eigenvectors);
+			}
+			catch (const MatrixNumericalError& error)
+			{
+				result.maxResidual = NoEstimate;
+				result.converged = false;
+				if (IsUsable(result.status))
+					result.status = AlgorithmStatus::NumericalInstability;
+				if (!result.errorMessage.empty())
+					result.errorMessage += "; ";
+				result.errorMessage += error.what();
+			}
 		}
 	}
 
@@ -71,17 +118,17 @@ namespace MML::MatrixAlg
 		if (matrix.rows() == 0 || matrix.rows() != matrix.cols())
 			throw MatrixDimensionError("SymmetricEigensystem - matrix must be non-empty and square",
 				matrix.rows(), matrix.cols(), -1, -1);
-		if (!std::isfinite(tolerance) || tolerance < REAL(0.0))
+		if (!std::isfinite(tolerance) || tolerance < static_cast<MML::Real>(0.0))
 			throw DomainError("SymmetricEigensystem - tolerance must be finite and nonnegative");
 		if (maxIterations < 0)
 			throw DomainError("SymmetricEigensystem - maxIterations must be nonnegative");
-		if (!IsSymmetric(matrix, MatrixComparisonTolerance<Real>{tolerance, tolerance}))
+		if (!IsSymmetric(matrix, MatrixComparisonTolerance<Real>{{}, tolerance}))
 			throw MatrixDimensionError("SymmetricEigensystem - matrix must be symmetric",
 				matrix.rows(), matrix.cols(), -1, -1);
 		MatrixSym<Real> symmetric(matrix.rows());
 		for (int row = 0; row < matrix.rows(); ++row)
 			for (int col = row; col < matrix.cols(); ++col)
-				symmetric(row, col) = REAL(0.5) * (matrix(row, col) + matrix(col, row));
+				symmetric(row, col) = static_cast<MML::Real>(0.5) * (matrix(row, col) + matrix(col, row));
 		const auto decomposition = SymmMatEigenSolverJacobi::Solve(symmetric, tolerance, maxIterations);
 		SelfAdjointEigensystemResult<Real> result;
 		result.eigenvalues = decomposition.eigenvalues;
@@ -96,11 +143,11 @@ namespace MML::MatrixAlg
 		Vector<Complex> eigenvalues(result.eigenvalues.size());
 		Matrix<Complex> eigenvectors(result.eigenvectors.rows(), result.eigenvectors.cols());
 		for (int index = 0; index < eigenvalues.size(); ++index)
-			eigenvalues[index] = Complex{result.eigenvalues[index], REAL(0.0)};
+			eigenvalues[index] = Complex{result.eigenvalues[index], static_cast<MML::Real>(0.0)};
 		for (int row = 0; row < eigenvectors.rows(); ++row)
 			for (int col = 0; col < eigenvectors.cols(); ++col)
-				eigenvectors(row, col) = Complex{result.eigenvectors(row, col), REAL(0.0)};
-		result.maxResidual = Detail::MaximumEigenResidual(matrix, eigenvalues, eigenvectors);
+				eigenvectors(row, col) = Complex{result.eigenvectors(row, col), static_cast<MML::Real>(0.0)};
+		Detail::SetEigenResidual(matrix, eigenvalues, eigenvectors, result);
 		return result;
 	}
 
@@ -112,20 +159,20 @@ namespace MML::MatrixAlg
 		if (matrix.rows() == 0 || matrix.rows() != matrix.cols())
 			throw MatrixDimensionError("HermitianEigensystem - matrix must be non-empty and square",
 				matrix.rows(), matrix.cols(), -1, -1);
-		if (!std::isfinite(tolerance) || tolerance < REAL(0.0))
+		if (!std::isfinite(tolerance) || tolerance < static_cast<MML::Real>(0.0))
 			throw DomainError("HermitianEigensystem - tolerance must be finite and nonnegative");
 		if (maxIterations < 0)
 			throw DomainError("HermitianEigensystem - maxIterations must be nonnegative");
-		if (!IsHermitian(matrix, MatrixComparisonTolerance<Real>{tolerance, tolerance}))
+		if (!IsHermitian(matrix, MatrixComparisonTolerance<Real>{{}, tolerance}))
 			throw MatrixDimensionError("HermitianEigensystem - matrix must be Hermitian",
 				matrix.rows(), matrix.cols(), -1, -1);
 		Matrix<Complex> hermitian(matrix.rows(), matrix.cols());
 		for (int row = 0; row < matrix.rows(); ++row)
 		{
-			hermitian(row, row) = Complex{matrix(row, row).real(), REAL(0.0)};
+			hermitian(row, row) = Complex{matrix(row, row).real(), static_cast<MML::Real>(0.0)};
 			for (int col = row + 1; col < matrix.cols(); ++col)
 			{
-				const Complex value = REAL(0.5) * (matrix(row, col) + std::conj(matrix(col, row)));
+				const Complex value = static_cast<MML::Real>(0.5) * (matrix(row, col) + std::conj(matrix(col, row)));
 				hermitian(row, col) = value;
 				hermitian(col, row) = std::conj(value);
 			}
@@ -143,8 +190,8 @@ namespace MML::MatrixAlg
 				std::to_string(maxIterations) + " sweeps";
 		Vector<Complex> eigenvalues(result.eigenvalues.size());
 		for (int index = 0; index < eigenvalues.size(); ++index)
-			eigenvalues[index] = Complex{result.eigenvalues[index], REAL(0.0)};
-		result.maxResidual = Detail::MaximumEigenResidual(matrix, eigenvalues, result.eigenvectors);
+			eigenvalues[index] = Complex{result.eigenvalues[index], static_cast<MML::Real>(0.0)};
+		Detail::SetEigenResidual(matrix, eigenvalues, result.eigenvectors, result);
 		return result;
 	}
 
@@ -153,7 +200,9 @@ namespace MML::MatrixAlg
 			Real tolerance = PrecisionValues<Real>::EigenSolverConvergenceTolerance,
 			int maxIterations = 100)
 	{
-		return SymmetricEigensystem(matrix, tolerance, maxIterations).eigenvalues;
+		auto result = SymmetricEigensystem(matrix, tolerance, maxIterations);
+		Detail::RequireUsableEigensystem(result, "SymmetricEigenvalues");
+		return std::move(result.eigenvalues);
 	}
 
 	inline Vector<Real> HermitianEigenvalues(
@@ -161,7 +210,9 @@ namespace MML::MatrixAlg
 			Real tolerance = PrecisionValues<Real>::EigenSolverConvergenceTolerance,
 			int maxIterations = 100)
 	{
-		return HermitianEigensystem(matrix, tolerance, maxIterations).eigenvalues;
+		auto result = HermitianEigensystem(matrix, tolerance, maxIterations);
+		Detail::RequireUsableEigensystem(result, "HermitianEigenvalues");
+		return std::move(result.eigenvalues);
 	}
 
 	template<MMLScalar Scalar>
@@ -182,12 +233,12 @@ namespace MML::MatrixAlg
 		EigensystemResult<Scalar> result;
 		if constexpr (MMLComplex<Scalar>)
 		{
-			if (IsHermitian(matrix, MatrixComparisonTolerance<MatrixMagnitude<Scalar>>{tolerance, tolerance}))
+			if (IsHermitian(matrix, MatrixComparisonTolerance<MatrixMagnitude<Scalar>>{{}, tolerance}))
 			{
 				const auto selfAdjoint = HermitianEigensystem(matrix, tolerance, maxIterations);
-				result.eigenvalues.Resize(selfAdjoint.eigenvalues.size());
+				result.eigenvalues.resize(selfAdjoint.eigenvalues.size());
 				for (int index = 0; index < result.eigenvalues.size(); ++index)
-					result.eigenvalues[index] = ComplexScalar{selfAdjoint.eigenvalues[index], REAL(0.0)};
+					result.eigenvalues[index] = ComplexScalar{selfAdjoint.eigenvalues[index], static_cast<MML::Real>(0.0)};
 				result.eigenvectors = selfAdjoint.eigenvectors;
 				result.converged = selfAdjoint.converged;
 				result.iterations = selfAdjoint.iterations;
@@ -203,24 +254,24 @@ namespace MML::MatrixAlg
 			result.eigenvectors = decomposition.eigenvectors;
 			result.converged = decomposition.converged;
 			result.iterations = decomposition.iterations;
-			result.maxResidual = decomposition.maxResidual;
 			result.status = decomposition.status;
 			result.algorithmName = decomposition.algorithmName;
 			result.errorMessage = decomposition.errorMessage;
+			Detail::SetEigenResidual(matrix, result.eigenvalues, result.eigenvectors, result);
 			return result;
 		}
 		else
 		{
-			if (IsSymmetric(matrix, MatrixComparisonTolerance<MatrixMagnitude<Scalar>>{tolerance, tolerance}))
+			if (IsSymmetric(matrix, MatrixComparisonTolerance<MatrixMagnitude<Scalar>>{{}, tolerance}))
 			{
 				const auto selfAdjoint = SymmetricEigensystem(matrix, tolerance, maxIterations);
-				result.eigenvalues.Resize(selfAdjoint.eigenvalues.size());
+				result.eigenvalues.resize(selfAdjoint.eigenvalues.size());
 				for (int index = 0; index < result.eigenvalues.size(); ++index)
-					result.eigenvalues[index] = ComplexScalar{selfAdjoint.eigenvalues[index], REAL(0.0)};
-				result.eigenvectors.Resize(matrix.rows(), matrix.cols());
+					result.eigenvalues[index] = ComplexScalar{selfAdjoint.eigenvalues[index], static_cast<MML::Real>(0.0)};
+				result.eigenvectors.resize(matrix.rows(), matrix.cols());
 				for (int row = 0; row < matrix.rows(); ++row)
 					for (int col = 0; col < matrix.cols(); ++col)
-						result.eigenvectors(row, col) = ComplexScalar{selfAdjoint.eigenvectors(row, col), REAL(0.0)};
+						result.eigenvectors(row, col) = ComplexScalar{selfAdjoint.eigenvectors(row, col), static_cast<MML::Real>(0.0)};
 				result.converged = selfAdjoint.converged;
 				result.iterations = selfAdjoint.iterations;
 				result.maxResidual = selfAdjoint.maxResidual;
@@ -231,13 +282,13 @@ namespace MML::MatrixAlg
 			}
 
 			const auto legacy = EigenSolver::Solve(matrix, tolerance, maxIterations);
-			result.eigenvalues.Resize(matrix.rows());
-			result.eigenvectors.Resize(matrix.rows(), matrix.cols());
+			result.eigenvalues.resize(matrix.rows());
+			result.eigenvectors.resize(matrix.rows(), matrix.cols());
 			for (int index = 0; index < matrix.rows(); ++index)
 				result.eigenvalues[index] = ComplexScalar{legacy.eigenvalues[index].real, legacy.eigenvalues[index].imag};
 			for (int index = 0; index < matrix.rows(); ++index)
 			{
-				if (legacy.isComplexPair[index] && legacy.eigenvalues[index].imag > tolerance && index + 1 < matrix.rows())
+				if (legacy.isComplexPair[index] && index + 1 < matrix.rows())
 				{
 					for (int row = 0; row < matrix.rows(); ++row)
 					{
@@ -250,17 +301,15 @@ namespace MML::MatrixAlg
 				else if (!legacy.isComplexPair[index])
 				{
 					for (int row = 0; row < matrix.rows(); ++row)
-						result.eigenvectors(row, index) = ComplexScalar{legacy.eigenvectors(row, index), REAL(0.0)};
+						result.eigenvectors(row, index) = ComplexScalar{legacy.eigenvectors(row, index), static_cast<MML::Real>(0.0)};
 				}
 			}
 			result.converged = legacy.converged;
 			result.iterations = legacy.iterations;
-			result.status = result.converged ? AlgorithmStatus::Success : AlgorithmStatus::MaxIterationsExceeded;
+			result.status = legacy.status;
 			result.algorithmName = "GeneralRealQR";
-			if (!result.converged)
-				result.errorMessage = "General real QR iteration did not converge within " +
-					std::to_string(maxIterations) + " iterations";
-			result.maxResidual = Detail::MaximumEigenResidual(matrix, result.eigenvalues, result.eigenvectors);
+			result.errorMessage = legacy.error_message;
+			Detail::SetEigenResidual(matrix, result.eigenvalues, result.eigenvectors, result);
 			return result;
 		}
 	}
@@ -271,7 +320,9 @@ namespace MML::MatrixAlg
 			MatrixMagnitude<Scalar> tolerance = PrecisionValues<MatrixMagnitude<Scalar>>::EigenSolverConvergenceTolerance,
 			int maxIterations = 1000)
 	{
-		return Eigensystem(matrix, tolerance, maxIterations).eigenvalues;
+		auto result = Eigensystem(matrix, tolerance, maxIterations);
+		Detail::RequireUsableEigensystem(result, "Eigenvalues");
+		return std::move(result.eigenvalues);
 	}
 
 	template<MMLScalar Scalar>
@@ -281,7 +332,7 @@ namespace MML::MatrixAlg
 			int maxIterations = 1000)
 	{
 		MatrixMagnitude<Scalar> maximum{};
-		for (const auto& eigenvalue : Eigensystem(matrix, tolerance, maxIterations).eigenvalues)
+		for (const auto& eigenvalue : Eigenvalues(matrix, tolerance, maxIterations))
 			maximum = std::max(maximum, static_cast<MatrixMagnitude<Scalar>>(std::abs(eigenvalue)));
 		return maximum;
 	}

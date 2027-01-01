@@ -21,7 +21,6 @@
 #define MML_MULTI_OBJECTIVE_H
 
 #include "MMLBase.h"
-#include "OptimizationCommon.h"
 #include "OptimizationProblem.h"
 #include "mml/mml_export.h"
 

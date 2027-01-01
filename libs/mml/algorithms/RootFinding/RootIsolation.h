@@ -2,7 +2,9 @@
 ///                         MinimalMathLibrary (MML)                                  ///
 ///                                                                                   ///
 ///  File:        RootIsolation.h                                                     ///
-///  Description: Structured scalar root isolation over finite intervals             ///
+///  Description: Sampling-based scalar root bracketing over finite intervals (sign changes   ///
+///               on a uniform grid plus heuristic tangent-root candidates) - not algebraic   ///
+///               root isolation; completeness is not certified                              ///
 ///                                                                                   ///
 ///  Copyright:   (c) 2024-2026 Zvonimir Vanjak                                       ///
 ///  License:     MIT License (see LICENSE.md)                                         ///
@@ -44,6 +46,7 @@ namespace MML::RootFinding {
 		Real estimate = 0.0;
 		Real residual = 0.0;
 		int sample_index = -1;
+		Real function_scale = 1.0; ///< Largest sampled |f|, at most 1: residual tolerances are relative to it
 	};
 
 	struct RootIsolationConfig {
@@ -136,6 +139,11 @@ namespace MML::RootFinding {
 			}
 		}
 
+		Real functionScale = 0;
+		for (const Real value : values)
+			if (std::isfinite(value)) functionScale = std::max(functionScale, std::abs(value));
+		functionScale = std::min(functionScale, Real(1));
+
 		std::vector<RootCandidate> rawCandidates;
 		for (int sampleIndex = 0; sampleIndex <= config.num_intervals; ++sampleIndex) {
 			const Real xCurrent = points[sampleIndex];
@@ -178,11 +186,13 @@ namespace MML::RootFinding {
 
 				RootCandidate candidate = RefineTangentCandidate(function,
 					points[sampleIndex - 1], points[sampleIndex + 1], sampleIndex, config);
-				if (candidate.residual <= config.tangent_tolerance)
+				if (candidate.residual <= config.tangent_tolerance * functionScale)
 					rawCandidates.push_back(candidate);
 			}
 		}
 
+		for (RootCandidate& candidate : rawCandidates)
+			candidate.function_scale = functionScale;
 		std::sort(rawCandidates.begin(), rawCandidates.end(),
 			[](const RootCandidate& left, const RootCandidate& right) {
 				return left.estimate < right.estimate;
@@ -203,6 +213,15 @@ namespace MML::RootFinding {
 		}
 	} // namespace Detail
 
+	/// @brief Sampling-based root bracketing: locate sign changes (and, optionally, tangent-root
+	/// candidates) of `function` on `[lower, upper]` by evaluating it on `num_intervals` equal cells.
+	///
+	/// **This is not root isolation in the algebraic sense** (Sturm sequences, Descartes' rule,
+	/// interval arithmetic): it cannot certify that every root was found or that each returned
+	/// interval holds exactly one. Roots closer together than the cell width are merged or missed,
+	/// and `TangentCandidate` entries come from a three-point |f| minimum refined by golden-section
+	/// search on |f| — they are candidates, not proven roots (check `residual`). Use the result to
+	/// seed `FindRootBrentDetailed` on each `SignChange` interval.
 	inline std::vector<RootCandidate> FindRootIntervals(const IRealFunction& function,
 		Real lower, Real upper, const RootIsolationConfig& config = {}) {
 		return Detail::FindRootIntervalsImpl(function, nullptr, lower, upper, config);

@@ -12,7 +12,9 @@
 #if !defined MML_MATRIX_TRIDIAG_H
 #define MML_MATRIX_TRIDIAG_H
 
+#include <mml/base/PrintFormatting.h>
 #include <mml/MMLBase.h>
+#include <algorithm>
 #include <mml/MMLExceptions.h>
 #include <mml/base/Matrix/MatrixPrintFormat.h>
 #include <mml/base/Matrix/Matrix.h>
@@ -38,22 +40,30 @@ namespace MML
 		Vector<Type> _aboveDiag;
 
 	public:
-		TridiagonalMatrix(int dim, const Vector<Type>& a, const Vector<Type>& diag, const Vector<Type>& c) : _belowDiag(a), _diag(diag), _aboveDiag(c), _dim(dim)
+		TridiagonalMatrix(int dim, const Vector<Type>& a, const Vector<Type>& diag, const Vector<Type>& c) : _dim(dim), _belowDiag(a), _diag(diag), _aboveDiag(c)
 		{
-			if( dim < 3)
-				throw MatrixDimensionError("TridiagonalMatrix constructor: dimension must be >= 3");
+			if( dim < 1)
+				throw MatrixDimensionError("TridiagonalMatrix constructor: dimension must be >= 1");
 
 			if (a.size() != dim || diag.size() != dim || c.size() != dim)
 				throw MatrixDimensionError("TridiagonalMatrix constructor: vector dimensions must match matrix dimension");
 		}
 
-		TridiagonalMatrix(int dim, std::initializer_list<Type> values) : _dim(dim), _belowDiag(dim), _diag(dim), _aboveDiag(dim)
+		TridiagonalMatrix(int dim, std::initializer_list<Type> values) : _dim(dim), _belowDiag(std::max(dim, 0)), _diag(std::max(dim, 0)), _aboveDiag(std::max(dim, 0))
 		{
-			if (values.size() != dim * 3 - 2)
+			if (dim < 1)
+				throw MatrixDimensionError("TridiagonalMatrix constructor: dimension must be >= 1");
+			if (static_cast<int>(values.size()) != dim * 3 - 2)
 				throw MatrixDimensionError("TridiagonalMatrix constructor: initializer list size must be 3*dim-2");
 
 			auto val = values.begin();
-			_belowDiag[0] = 0.0;
+			if (dim == 1) {
+				_belowDiag[0] = Type{};
+				_diag[0] = *val;
+				_aboveDiag[0] = Type{};
+				return;
+			}
+			_belowDiag[0] = Type{};
 			_diag[0] = *val++;
 			_aboveDiag[0] = *val++;
 			for (int i = 1; i < dim - 1; ++i)
@@ -64,44 +74,59 @@ namespace MML
 			}
 			_belowDiag[dim - 1] = *val++;
 			_diag[dim - 1] = *val++;
-			_aboveDiag[dim - 1] = 0.0;
+			_aboveDiag[dim - 1] = Type{};
 		}
 
 		int rows() const noexcept { return _dim; }
 		int cols() const noexcept { return _dim; }
 
 		Type  operator()(int i, int j) const {
+			if (i < 0 || i >= _dim || j < 0 || j >= _dim)
+				throw MatrixAccessBoundsError("TridiagonalMatrix::operator() const", i, j, _dim, _dim);
 			if (i == j)
 				return _diag[i];
 			else if (i == j - 1)
 				return _aboveDiag[i];
-			else if (i == j + 1 && j < _dim - 1)
+			else if (i == j + 1)
 				return _belowDiag[i];
 			else
 				return 0.0;
 		}
 		Type& operator()(int i, int j) {
+			if (i < 0 || i >= _dim || j < 0 || j >= _dim)
+				throw MatrixAccessBoundsError("TridiagonalMatrix::operator()", i, j, _dim, _dim);
 			if (i == j)
 				return _diag[i];
 			else if (i == j - 1)
 				return _aboveDiag[i];
-			else if (i == j + 1 && j < _dim - 1)
+			else if (i == j + 1)
 				return _belowDiag[i];
 			else
-				throw MatrixAccessBoundsError("TridiagonalMatrix::operator()", i, j, _dim, _dim);
+				throw MatrixAccessBoundsError("TridiagonalMatrix::operator() - element outside the three diagonals is not writable", i, j, _dim, _dim);
 		}
 
-		bool IsEqualTo(const TridiagonalMatrix& b, Type eps = Defaults::MatrixIsEqualTolerance) const
+		/// @brief Inclusive absolute-tolerance comparison of all stored band entries.
+		/// @return False for mismatched dimensions, nonfinite entries or invalid tolerance.
+		bool IsEqualTo(const TridiagonalMatrix& b, Real eps = Precision::MatrixIsEqualTolerance) const
 		{
-			if (_dim != b._dim)
+			if (_dim != b._dim || !std::isfinite(eps) || eps < 0)
 				return false;
 
+			const auto equal = [eps](const Type& first, const Type& second) {
+				if constexpr (std::is_integral_v<Type>) {
+					const auto difference = first >= second
+						? static_cast<unsigned long long>(first) - static_cast<unsigned long long>(second)
+						: static_cast<unsigned long long>(second) - static_cast<unsigned long long>(first);
+					// Compare in integer space: converting a large difference to Real can round it down to eps.
+					return eps >= static_cast<Real>(std::numeric_limits<unsigned long long>::max()) ||
+						difference <= static_cast<unsigned long long>(eps);
+				} else {
+					return IsFiniteValue(first) && IsFiniteValue(second) && Abs(first - second) <= eps;
+				}
+			};
 			for (int i = 0; i < _dim; i++) {
-				if (std::abs(_diag[i] - b._diag[i]) > eps)
-					return false;
-				if (std::abs(_belowDiag[i] - b._belowDiag[i]) > eps)
-					return false;
-				if (std::abs(_aboveDiag[i] - b._aboveDiag[i]) > eps)
+				if (!equal(_diag[i], b._diag[i]) || !equal(_belowDiag[i], b._belowDiag[i]) ||
+					!equal(_aboveDiag[i], b._aboveDiag[i]))
 					return false;
 			}
 			return true;
@@ -140,7 +165,6 @@ namespace MML
 
 		friend TridiagonalMatrix operator*(const TridiagonalMatrix& a, Type b)
 		{
-			int	i, j;
 			TridiagonalMatrix	ret(a);
 
 			for (int i = 0; i < ret._belowDiag.size(); i++)
@@ -154,7 +178,6 @@ namespace MML
 		}
 		friend TridiagonalMatrix operator*(Type a, const TridiagonalMatrix& b)
 		{
-			int	i, j;
 			TridiagonalMatrix	ret(b);
 
 			for (int i = 0; i < ret._belowDiag.size(); i++)
@@ -168,7 +191,6 @@ namespace MML
 		}
 		friend TridiagonalMatrix operator/(const TridiagonalMatrix& a, Type b)
 		{
-			int	i, j;
 			TridiagonalMatrix	ret(a);
 
 			for (int i = 0; i < ret._belowDiag.size(); i++)
@@ -181,7 +203,8 @@ namespace MML
 			return ret;
 		}
 
-		TridiagonalMatrix GetTranspose() const
+		/// @brief Returns the transpose (copy). Swaps and shifts the above/below diagonals.
+		[[nodiscard]] TridiagonalMatrix Transposed() const
 		{
 			// For a tridiagonal matrix, transpose swaps and shifts the above and below diagonals
 			// belowDiag_new[i] = aboveDiag_old[i-1] (with belowDiag_new[0] = 0)
@@ -200,54 +223,79 @@ namespace MML
 			return TridiagonalMatrix(_dim, newBelowDiag, _diag, newAboveDiag);
 		}
 
-		/// @brief Computes the generally dense inverse of this tridiagonal matrix.
-		/// @return Full matrix whose columns solve A*x_j = e_j.
-		/// @throws SingularMatrixError If the Thomas factorization encounters a zero pivot.
-		Matrix<Type> GetInverse() const
+		/// @deprecated Use Transposed() (CONTRACT_POLICY §11: noun/participle returns a copy).
+		[[deprecated("use Transposed()")]]
+		TridiagonalMatrix GetTranspose() const { return Transposed(); }
+
+		/// @brief Converts to full matrix representation (dense n×n copy).
+		Matrix<Type> ToFullMatrix() const
 		{
-			Matrix<Type> inverse(_dim, _dim);
-			Vector<Type> basis(_dim);
-
-			for (int column = 0; column < _dim; ++column) {
-				basis[column] = Type{1};
-				const Vector<Type> solution = Solve(basis);
-				for (int row = 0; row < _dim; ++row)
-					inverse(row, column) = solution[row];
-				basis[column] = Type{0};
-			}
-
-			return inverse;
+			Matrix<Type> full(_dim, _dim);
+			for (int i = 0; i < _dim; i++)
+				for (int j = 0; j < _dim; j++)
+					full(i, j) = (*this)(i, j);
+			return full;
 		}
+
 
 		void Solve(const Vector<Type>& rhs, Vector<Type>& sol) const
 		{
 			int j, n = _belowDiag.size();
+			if (rhs.size() != n)
+				throw VectorDimensionError("TridiagonalMatrix::Solve - rhs size must equal matrix dimension", rhs.size(), n);
+			if (sol.size() != n)
+				throw VectorDimensionError("TridiagonalMatrix::Solve - solution vector size must equal matrix dimension", sol.size(), n);
+			if (n == 0)
+				return;
+
 			Type bet;  // Must be Type to work with complex matrices
 			Vector<Type> gam(n);
 
-			// Compute scale-relative tolerance based on max diagonal magnitude
-			Real maxDiag = Real{0};
+			Real matrixScale = Real{0};
+			const auto coefficientMagnitude = [](const Type& value) {
+				if constexpr (MMLComplex<Type>)
+					return std::max(Abs(value.real()), Abs(value.imag()));
+				else
+					return Abs(value);
+			};
 			for (int i = 0; i < n; i++) {
-				Real mag = std::abs(_diag[i]);
-				if (mag > maxDiag) maxDiag = mag;
+				if (!IsFiniteValue(_diag[i]) || !IsFiniteValue(rhs[i]) ||
+					(i > 0 && !IsFiniteValue(_belowDiag[i])) ||
+					(i + 1 < n && !IsFiniteValue(_aboveDiag[i])))
+					throw NumericInputError("TridiagonalMatrix::Solve - matrix and rhs must be finite");
+				matrixScale = std::max(matrixScale, coefficientMagnitude(_diag[i]));
+				if (i > 0) matrixScale = std::max(matrixScale, coefficientMagnitude(_belowDiag[i]));
+				if (i + 1 < n) matrixScale = std::max(matrixScale, coefficientMagnitude(_aboveDiag[i]));
 			}
-			Real tol = maxDiag * std::numeric_limits<Real>::epsilon();
-			if (tol < std::numeric_limits<Real>::epsilon())
-				tol = std::numeric_limits<Real>::epsilon();
+			if (matrixScale == 0)
+				throw SingularMatrixError("TridiagonalMatrix::Solve - zero pivot at element 0", 0, 0);
+			// Normalize the Thomas recurrence before elimination. Both epsilon*scale
+			// and unscaled elimination products can underflow in subnormal systems.
+			// Integral instantiations retain their existing integer-division arithmetic.
+			// A real divisor keeps complex normalization componentwise, avoiding complex-division overflow.
+			using CoefficientScale = std::conditional_t<MMLComplex<Type>, Real, Type>;
+			const CoefficientScale coefficientScale = std::is_integral_v<Type> ? CoefficientScale{1} : CoefficientScale(matrixScale);
+			const Real pivotScale = std::is_integral_v<Type> ? matrixScale : Real{1};
+			const auto unsafePivot = [pivotScale](const Type& pivot) {
+				const Real magnitude = Abs(pivot);
+				return !std::isfinite(magnitude) || magnitude == 0 ||
+					magnitude / pivotScale < Precision::Eps;
+			};
 
-			if (std::abs(_diag[0]) < tol)
+			bet = _diag[0] / coefficientScale;
+			if (unsafePivot(bet))
 				throw SingularMatrixError("TridiagonalMatrix::Solve - zero pivot at element 0", 0, 0);
 
-			sol[0] = rhs[0] / (bet = _diag[0]);
+			sol[0] = (rhs[0] / coefficientScale) / bet;
 
 			for (j = 1; j < n; j++) {
-				gam[j] = _aboveDiag[j - 1] / bet;
-				bet = _diag[j] - _belowDiag[j] * gam[j];
+				gam[j] = (_aboveDiag[j - 1] / coefficientScale) / bet;
+				bet = (_diag[j] / coefficientScale) - (_belowDiag[j] / coefficientScale) * gam[j];
 
-				if (std::abs(bet) < tol)
-					throw SingularMatrixError("TridiagonalMatrix::Solve - zero pivot during elimination", j, j);
+				if (unsafePivot(bet))
+					throw SingularMatrixError("TridiagonalMatrix::Solve - zero pivot during elimination", Real(j), j);
 
-				sol[j] = (rhs[j] - _belowDiag[j] * sol[j - 1]) / bet;
+				sol[j] = ((rhs[j] / coefficientScale) - (_belowDiag[j] / coefficientScale) * sol[j - 1]) / bet;
 			}
 			for (j = (n - 2); j >= 0; j--)
 				sol[j] -= gam[j + 1] * sol[j + 1];
@@ -262,54 +310,7 @@ namespace MML
 		// New formatted print with MatrixPrintFormat
 		void Print(std::ostream& stream, const MatrixPrintFormat& fmt = MatrixPrintFormat::Default()) const
 		{
-			// Show header if requested
-			if (fmt.showHeader) {
-				stream << "Rows: " << _dim << " Cols: " << _dim << " (Tridiagonal)" << std::endl;
-			}
-
-			// Set formatting flags
-			std::ios_base::fmtflags oldFlags = stream.flags();
-			if (fmt.scientific)
-				stream << std::scientific;
-			else if (fmt.fixed)
-				stream << std::fixed;
-
-			// Compact mode - print on one line for small matrices
-			if (fmt.compactMode && _dim <= 3) {
-				if (fmt.showBrackets)
-					stream << "[";
-				for (int i = 0; i < _dim; i++) {
-					if (i > 0) stream << "; ";
-					for (int j = 0; j < _dim; j++) {
-						if (j > 0) stream << fmt.delimiter;
-						stream << std::setw(fmt.width) << std::setprecision(fmt.precision) << (*this)(i, j);
-					}
-				}
-				if (fmt.showBrackets)
-					stream << "]";
-				stream << std::endl;
-			}
-			else {
-				// Normal multi-line mode
-				for (int i = 0; i < _dim; i++)
-				{
-					if (fmt.showBrackets)
-						stream << "[ ";
-					for (int j = 0; j < _dim; j++)
-					{
-						stream << std::setw(fmt.width) << std::setprecision(fmt.precision) << (*this)(i, j);
-						if (j < _dim - 1)
-							stream << fmt.delimiter;
-					}
-					if (fmt.showBrackets)
-						stream << " ]";
-					if (i < _dim - 1)
-						stream << std::endl;
-				}
-			}
-
-			// Restore original flags
-			stream.flags(oldFlags);
+			PrintFormatting::Matrix(stream, rows(), cols(), [&](int i, int j) { return (*this)(i, j); }, fmt, " (Tridiagonal)");
 		}
 
 		/// @brief Print with explicit width and precision.

@@ -4,7 +4,17 @@
 
 The Fourier package provides comprehensive tools for frequency-domain analysis, including fast transforms, spectral estimation, window functions, and convolution operations.
 
+Fourier coefficient integration (`FourierBasis`, `ComplexFourierBasis`, and
+`FourierSeries`) uses the existing core adaptive Gauss-Kronrod implementation.
+The supplied `eps` is used as absolute and relative integration tolerance;
+failure to meet it propagates as an integration error. Non-converged trapezoidal
+estimates are not silently accepted. This policy handles square/sawtooth inputs
+without weakening accuracy checks or adding a second quadrature implementation.
+
 ## Features
+
+For the core/package boundary, exact periodogram scaling, frame-start timing and
+dB substitution conventions, see [Spectrum layering](fourier/SpectrumLayering.md).
 
 ### Transform Algorithms
 - **FFT** - Cooley-Tukey radix-2 algorithm, O(n log n), power-of-2 sizes
@@ -267,5 +277,5 @@ Applied signal: $x_w[n] = x[n] \cdot w[n]$
 ## See Also
 
 - [mml_packages/README.md](../README.md) - Package overview
-- [Optimization Package](../optimization/README.md) - Uses Fourier for frequency-domain optimization
-- [PDE Package](../pde/README.md) - Spectral methods for PDE solving
+- [Optimization Package](README_Optimization.md) - Uses Fourier for frequency-domain optimization
+- [PDE Package](README_PDE.md) - Spectral methods for PDE solving

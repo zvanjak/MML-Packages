@@ -287,8 +287,8 @@ auto normalized = Correlation::CrossNormalized(signal1, signal2);
 **Purpose**: Estimate frequency content and power distribution.
 
 ```cpp
-#include "mml/Fourier/Spectrum.h"
-#include "mml/Fourier/Windowing.h"
+#include <fourier/Spectrum.h>
+#include <mml/algorithms/Fourier/FourierWindowing.h>
 
 Vector<Real> signal(2048);
 // ... fill signal ...
@@ -305,7 +305,7 @@ auto welch = PowerSpectrum::Welch(signal, 1024, 512);  // 1024-pt segments, 50% 
 
 // Frequency axis
 Real sampleRate = 1000.0;  // Hz
-auto freqs = PowerSpectrum::FrequencyAxis(spectrum.size(), sampleRate);
+auto freqs = MML::Fourier::FrequencyAxis(signal.size(), sampleRate, FrequencyAxisLayout::OneSided);
 ```
 
 **Methods**:
@@ -323,7 +323,7 @@ auto freqs = PowerSpectrum::FrequencyAxis(spectrum.size(), sampleRate);
 **Purpose**: Visualize how frequency content changes over time.
 
 ```cpp
-#include "mml/Fourier/Spectrum.h"
+#include <fourier/Spectrum.h>
 
 Vector<Real> signal(10000);
 // ... fill signal (e.g., chirp) ...
@@ -356,7 +356,7 @@ auto powerSpec = Spectrogram::PowerSpectrogram(signal, windowSize, hopSize);
 **Purpose**: Taper signals to reduce frequency leakage in FFT.
 
 ```cpp
-#include "mml/Fourier/Windowing.h"
+#include <mml/algorithms/Fourier/FourierWindowing.h>
 
 int N = 512;
 
@@ -500,8 +500,8 @@ auto filtered = RealFFT::Inverse(spectrum);
 ### Example 2: Spectral Analysis
 
 ```cpp
-#include "mml/Fourier/Spectrum.h"
-#include "mml/Fourier/Windowing.h"
+#include <fourier/Spectrum.h>
+#include <mml/algorithms/Fourier/FourierWindowing.h>
 
 Vector<Real> signal(2048);
 // ... load signal from sensor ...
@@ -687,6 +687,6 @@ FourierBasis basis(M_PI);
 
 ## See Also
 
-- [Function_analyzer.md](Function_analyzer.md) - Function analysis and feature extraction
-- [Statistics.md](Statistics.md) - Statistical analysis of signals
-- [README_Algorithms.md](README_Algorithms.md) - Algorithm overview
+- [Function_analyzer.md](https://github.com/zvanjak/MML/blob/master/docs/algorithms/Function_analyzer.md) - Function analysis and feature extraction
+- [Statistics.md](https://github.com/zvanjak/MML/blob/master/docs/algorithms/Statistics.md) - Statistical analysis of signals
+- [README_Algorithms.md](https://github.com/zvanjak/MML/blob/master/docs/algorithms/README_Algorithms.md) - Algorithm overview

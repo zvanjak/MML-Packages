@@ -22,6 +22,24 @@ namespace MML
 {
 	namespace detail
 	{
+		template<int Rank>
+		void ValidateTensorVarianceCounts(int covariant, int contravariant)
+		{
+			if (covariant < 0 || covariant > Rank || contravariant < 0 || contravariant > Rank ||
+				contravariant != Rank - covariant)
+				throw TensorCovarContravarNumError("Tensor variance counts must be nonnegative and sum to the rank",
+					contravariant, covariant);
+		}
+
+		template<int Rank>
+		inline void ValidateTensorContractionIndices(int first, int second)
+		{
+			if (first < 0 || first >= Rank || second < 0 || second >= Rank)
+				throw TensorIndexError("Tensor contraction - index position out of range");
+			if (first == second)
+				throw TensorIndexError("Tensor contraction - index positions must differ");
+		}
+
 		template<int N>
 		Real DeterminantForLeviCivitaTensor(const MatrixNM<Real, N, N>& matrix)
 		{
@@ -34,7 +52,7 @@ namespace MML
 			}
 			else if constexpr (N == 4)
 			{
-				Real det = REAL(0.0);
+				Real det = static_cast<MML::Real>(0.0);
 				for (int col = 0; col < 4; col++)
 				{
 					MatrixNM<Real, 3, 3> minor;
@@ -48,7 +66,7 @@ namespace MML
 							minor(i - 1, minorCol++) = matrix(i, j);
 						}
 					}
-					Real cofactorSign = (col % 2 == 0) ? REAL(1.0) : -REAL(1.0);
+					Real cofactorSign = (col % 2 == 0) ? static_cast<MML::Real>(1.0) : -static_cast<MML::Real>(1.0);
 					det += cofactorSign * matrix(0, col) * DeterminantForLeviCivitaTensor<3>(minor);
 				}
 				return det;

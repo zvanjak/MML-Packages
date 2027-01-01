@@ -32,7 +32,7 @@ cmake --build build --target PDE_Gallery_Examples --config Release
 
 ### Source Code Location
 
-Complete source: [`src/docs_demos/pde/gallery_examples_simple.cpp`](../../src/docs_demos/pde/gallery_examples_simple.cpp)
+Complete source: [`src/docs_demos/pde/gallery_examples_simple.cpp`](../../docs_demos/pde/gallery_examples_simple.cpp)
 
 ---
 

@@ -11,7 +11,7 @@
 #if !defined MML_GRAPH_ALGORITHMS_GRAPHS_GRAPHSPECTRAL_H
 #define MML_GRAPH_ALGORITHMS_GRAPHS_GRAPHSPECTRAL_H
 
-#include <mml/algorithms/Graphs/GraphTraversal.h>
+#include <mml_ext/algorithms/Graphs/GraphTraversal.h>
 #include <mml/algorithms/Eigen/SymmMatEigenSolverJacobi.h>
 #include <algorithm>
 #include <cmath>

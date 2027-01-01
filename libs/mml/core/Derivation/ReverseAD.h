@@ -14,12 +14,15 @@
 
 #include <mml/MMLBase.h>
 #include <mml/MMLExceptions.h>
+#include <mml/core/Derivation/ADArithmetic.h>
 
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace MML::AD
@@ -61,14 +64,61 @@ namespace MML::AD
     class Tape
     {
     private:
+        friend class ADVar;
+
         std::vector<TapeEntry> entries_;
         bool backward_complete_ = false;
+        uint64_t generation_ = 0;
+
+        void RequireInvalidationCapacity() const
+        {
+            if (generation_ == std::numeric_limits<uint64_t>::max())
+                throw ResourceLimitError("Tape: invalidation generation exhausted");
+        }
 
     public:
+        Tape() = default;
+        Tape(const Tape& other)
+            : entries_(other.entries_), backward_complete_(other.backward_complete_) {}
+
+        Tape(Tape&& other)
+        {
+            *this = std::move(other);
+        }
+
+        Tape& operator=(const Tape& other)
+        {
+            if (this == &other)
+                return *this;
+            RequireInvalidationCapacity();
+            auto replacement = other.entries_;
+            entries_.swap(replacement);
+            backward_complete_ = other.backward_complete_;
+            ++generation_;
+            return *this;
+        }
+
+        Tape& operator=(Tape&& other)
+        {
+            if (this == &other)
+                return *this;
+            RequireInvalidationCapacity();
+            other.RequireInvalidationCapacity();
+            entries_ = std::move(other.entries_);
+            backward_complete_ = other.backward_complete_;
+            ++generation_;
+            other.entries_.clear();
+            other.backward_complete_ = false;
+            ++other.generation_;
+            return *this;
+        }
+
         void clear()
         {
+            RequireInvalidationCapacity();
             entries_.clear();
             backward_complete_ = false;
+            ++generation_;
         }
 
         size_t size() const { return entries_.size(); }
@@ -80,7 +130,7 @@ namespace MML::AD
         int push(ADOp op, int arg1, int arg2, Real value)
         {
             const int idx = static_cast<int>(entries_.size());
-            entries_.push_back({ op, arg1, arg2, value, 0.0 });
+            entries_.emplace_back(op, arg1, arg2, value, Real(0));
             backward_complete_ = false;
             return idx;
         }
@@ -122,8 +172,11 @@ namespace MML::AD
                 case ADOp::DIV:
                 {
                     const Real denom = entries_[entry.arg2].value;
+                    if (entry.arg1 == entry.arg2 && denom != Real(0) && std::isfinite(denom))
+                        break;
                     entries_[entry.arg1].adjoint += adj / denom;
-                    entries_[entry.arg2].adjoint -= adj * entries_[entry.arg1].value / (denom * denom);
+                    entries_[entry.arg2].adjoint += Detail::QuotientTangent(
+                        entries_[entry.arg1].value, Real(0), denom, adj);
                     break;
                 }
                 case ADOp::NEG:
@@ -144,19 +197,19 @@ namespace MML::AD
                 case ADOp::ASIN:
                 {
                     const Real a = entries_[entry.arg1].value;
-                    entries_[entry.arg1].adjoint += adj / std::sqrt(1.0 - a * a);
+                    entries_[entry.arg1].adjoint += adj / std::sqrt((MML::Real(1.0) - a) * (MML::Real(1.0) + a));
                     break;
                 }
                 case ADOp::ACOS:
                 {
                     const Real a = entries_[entry.arg1].value;
-                    entries_[entry.arg1].adjoint -= adj / std::sqrt(1.0 - a * a);
+                    entries_[entry.arg1].adjoint -= adj / std::sqrt((MML::Real(1.0) - a) * (MML::Real(1.0) + a));
                     break;
                 }
                 case ADOp::ATAN:
                 {
                     const Real a = entries_[entry.arg1].value;
-                    entries_[entry.arg1].adjoint += adj / (1.0 + a * a);
+                    entries_[entry.arg1].adjoint += adj / (MML::Real(1.0) + a * a);
                     break;
                 }
                 case ADOp::SINH:
@@ -167,8 +220,10 @@ namespace MML::AD
                     break;
                 case ADOp::TANH:
                 {
-                    const Real th = std::tanh(entries_[entry.arg1].value);
-                    entries_[entry.arg1].adjoint += adj * (1.0 - th * th);
+                    // sech(a) from exp(-|a|): 1 - tanh²(a) cancels for large |a|
+                    const Real e = std::exp(-std::abs(entries_[entry.arg1].value));
+                    const Real sech = MML::Real(2.0) * e / (MML::Real(1.0) + e * e);
+                    entries_[entry.arg1].adjoint += adj * sech * sech;
                     break;
                 }
                 case ADOp::EXP:
@@ -178,13 +233,14 @@ namespace MML::AD
                     entries_[entry.arg1].adjoint += adj / entries_[entry.arg1].value;
                     break;
                 case ADOp::SQRT:
-                    entries_[entry.arg1].adjoint += adj / (2.0 * entry.value);
+                    entries_[entry.arg1].adjoint += adj / (MML::Real(2.0) * entry.value);
                     break;
                 case ADOp::POW:
                 {
                     const Real a = entries_[entry.arg1].value;
                     const Real b = entries_[entry.arg2].value;
-                    entries_[entry.arg1].adjoint += adj * b * std::pow(a, b - 1.0);
+                    if (b != 0.0)
+                        entries_[entry.arg1].adjoint += adj * b * std::pow(a, b - MML::Real(1.0));
                     if (a > 0.0)
                         entries_[entry.arg2].adjoint += adj * entry.value * std::log(a);
                     break;
@@ -192,7 +248,7 @@ namespace MML::AD
                 case ADOp::ABS:
                 {
                     const Real a = entries_[entry.arg1].value;
-                    entries_[entry.arg1].adjoint += adj * (a >= 0.0 ? 1.0 : -1.0);
+                    entries_[entry.arg1].adjoint += adj * (a >= MML::Real(0.0) ? MML::Real(1.0) : -MML::Real(1.0));
                     break;
                 }
                 }
@@ -202,6 +258,36 @@ namespace MML::AD
         }
 
         bool isBackwardComplete() const { return backward_complete_; }
+
+        bool IsConstant(int index) const
+        {
+            if (index < 0 || index >= static_cast<int>(entries_.size()))
+                throw ArgumentError("Tape::IsConstant: invalid index");
+            if (entries_[index].op == ADOp::VAR)
+                return false;
+            if (entries_[index].op == ADOp::CONSTANT)
+                return true;
+            std::vector<bool> needed(static_cast<size_t>(index) + 1, false);
+            needed[index] = true;
+            for (int i = index; i >= 0; --i)
+            {
+                if (!needed[i])
+                    continue;
+                const auto& entry = entries_[i];
+                if (entry.op == ADOp::VAR)
+                    return false;
+                if (entry.op == ADOp::CONSTANT)
+                    continue;
+                for (int arg : {entry.arg1, entry.arg2})
+                {
+                    if (arg >= i)
+                        throw ArgumentError("Tape::IsConstant: invalid dependency");
+                    if (arg >= 0)
+                        needed[arg] = true;
+                }
+            }
+            return true;
+        }
     };
 
     class ADVar
@@ -209,10 +295,20 @@ namespace MML::AD
     private:
         Tape* tape_ = nullptr;
         int idx_ = -1;
+        uint64_t generation_ = 0;
         Real constant_value_ = 0.0;
+
+        void RequireValid() const
+        {
+            if (tape_ && (generation_ != tape_->generation_ || idx_ < 0
+                || static_cast<size_t>(idx_) >= tape_->entries_.size()))
+                throw ArgumentError("ADVar: handle invalidated by tape clear, move or replacement");
+        }
 
         static Tape* commonTape(const ADVar& a, const ADVar& b)
         {
+            a.RequireValid();
+            b.RequireValid();
             if (a.tape_ && b.tape_ && a.tape_ != b.tape_)
                 throw ArgumentError("ADVar: operands belong to different tapes");
             return a.tape_ ? a.tape_ : b.tape_;
@@ -220,6 +316,7 @@ namespace MML::AD
 
         int indexOn(Tape* tape) const
         {
+            RequireValid();
             if (!tape)
                 return -1;
             if (tape_ == tape)
@@ -231,11 +328,13 @@ namespace MML::AD
 
         struct TapeIndexTag {};
 
-        ADVar(Tape* tape, int idx, TapeIndexTag) : tape_(tape), idx_(idx) {}
+        ADVar(Tape* tape, int idx, TapeIndexTag)
+            : tape_(tape), idx_(idx), generation_(tape->generation_) {}
 
     public:
         static ADVar makeUnary(const ADVar& a, ADOp op, Real value)
         {
+            a.RequireValid();
             if (!a.tape_)
                 return ADVar(value);
             return ADVar(a.tape_, a.tape_->push(op, a.idx_, -1, value), TapeIndexTag{});
@@ -256,6 +355,7 @@ namespace MML::AD
             if (!tape_)
                 throw ArgumentError("ADVar: input variable requires a tape");
             idx_ = tape_->push(ADOp::VAR, -1, -1, value);
+            generation_ = tape_->generation_;
         }
 
         static ADVar constant(Tape* tape, Real value)
@@ -267,6 +367,7 @@ namespace MML::AD
 
         Real value() const
         {
+            RequireValid();
             if (!tape_)
                 return constant_value_;
             return (*tape_)[idx_].value;
@@ -274,16 +375,18 @@ namespace MML::AD
 
         Real adjoint() const
         {
+            RequireValid();
             if (!tape_)
                 return 0.0;
             return (*tape_)[idx_].adjoint;
         }
 
-        int index() const { return idx_; }
-        Tape* tape() const { return tape_; }
+        int index() const { RequireValid(); return idx_; }
+        Tape* tape() const { RequireValid(); return tape_; }
 
         void backward() const
         {
+            RequireValid();
             if (!tape_)
                 throw ArgumentError("ADVar::backward: constants are not recorded on a tape");
             tape_->backward(idx_);
@@ -294,13 +397,13 @@ namespace MML::AD
         friend ADVar operator*(const ADVar& a, const ADVar& b) { return makeBinary(a, b, ADOp::MUL, a.value() * b.value()); }
         friend ADVar operator/(const ADVar& a, const ADVar& b)
         {
-            const Real denom = b.value();
+            const Real numerator = a.value(), denom = b.value();
             if (denom == 0.0)
                 throw DivisionByZeroError("ADVar: division by zero");
-            return makeBinary(a, b, ADOp::DIV, a.value() / denom);
+            return makeBinary(a, b, ADOp::DIV, numerator / denom);
         }
         friend ADVar operator-(const ADVar& a) { return makeUnary(a, ADOp::NEG, -a.value()); }
-        friend ADVar operator+(const ADVar& a) { return a; }
+        friend ADVar operator+(const ADVar& a) { a.RequireValid(); return a; }
 
         friend ADVar operator+(const ADVar& a, Real b) { return a + ADVar(b); }
         friend ADVar operator+(Real a, const ADVar& b) { return ADVar(a) + b; }
@@ -344,7 +447,14 @@ namespace MML::AD
         return ADVar::makeUnary(x, ADOp::SQRT, std::sqrt(x.value()));
     }
     inline ADVar abs(const ADVar& x) { return ADVar::makeUnary(x, ADOp::ABS, std::abs(x.value())); }
-    inline ADVar pow(const ADVar& base, const ADVar& exp) { return ADVar::makeBinary(base, exp, ADOp::POW, std::pow(base.value(), exp.value())); }
+    inline ADVar pow(const ADVar& base, const ADVar& exp)
+    {
+        const Real a = base.value(), b = exp.value();
+        // Positive bases do not need an exponent-ancestry walk.
+        const bool fixedOrPositive = a > 0 || !exp.tape() || exp.tape()->IsConstant(exp.index());
+        Detail::RequirePowerDomain(a, b, fixedOrPositive);
+        return ADVar::makeBinary(base, exp, ADOp::POW, std::pow(a, b));
+    }
     inline ADVar pow(const ADVar& base, Real exp) { return pow(base, ADVar(exp)); }
     inline ADVar pow(Real base, const ADVar& exp) { return pow(ADVar(base), exp); }
 
@@ -354,8 +464,22 @@ namespace MML::AD
         return os;
     }
 
+    namespace Detail
+    {
+        inline bool BackpropagateIfRecorded(const ADVar& output)
+        {
+            if (output.tape()) {
+                output.backward();
+                return true;
+            }
+            if (!std::isfinite(output.value()))
+                throw NumericalMethodError("Reverse AD: non-finite constant output");
+            return false;
+        }
+    }
+
     template<typename F>
-    std::vector<Real> gradientReverse(F&& f, const std::vector<Real>& x)
+    std::vector<Real> CalcGradientReverseAD(F&& f, const std::vector<Real>& x)
     {
         Tape tape;
         std::vector<ADVar> variables;
@@ -365,14 +489,20 @@ namespace MML::AD
             variables.emplace_back(&tape, xi);
 
         ADVar result = f(variables);
-        result.backward();
+        const bool recorded = Detail::BackpropagateIfRecorded(result);
 
         std::vector<Real> grad(x.size());
         for (size_t i = 0; i < x.size(); ++i)
-            grad[i] = variables[i].adjoint();
+            grad[i] = recorded ? variables[i].adjoint() : Real(0);
 
         return grad;
     }
+
+    // ---- Deprecated 2.0 spelling (CONTRACT_POLICY section 11) ----
+    template<typename F>
+    [[deprecated("use CalcGradientReverseAD()")]]
+    std::vector<Real> gradientReverse(F&& f, const std::vector<Real>& x) { return CalcGradientReverseAD(std::forward<F>(f), x); }
+
 }
 
 #endif // MML_AD_REVERSE_AD_H

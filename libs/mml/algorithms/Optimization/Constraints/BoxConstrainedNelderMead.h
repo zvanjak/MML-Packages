@@ -53,7 +53,7 @@ namespace MML::Optimization
 			for (int vertexIndex = 1; vertexIndex <= N; ++vertexIndex) {
 				int component = vertexIndex - 1;
 				Real delta = deltas[component];
-				if (!std::isfinite(delta) || delta == REAL(0.0))
+				if (!std::isfinite(delta) || delta == static_cast<MML::Real>(0.0))
 					throw MultidimOptimizationInputError("BoxConstrainedNelderMead: deltas[" + std::to_string(component) + "] must be finite and non-zero");
 
 				VectorN<Real, N> vertex = base;
@@ -83,7 +83,7 @@ namespace MML::Optimization
 			ValidateMultidimTolerance(_config.tolerance, "BoxConstrainedNelderMead tolerance");
 			if (_config.max_iterations <= 0)
 				throw MultidimOptimizationInputError("BoxConstrainedNelderMead max_iterations must be positive");
-			if (!std::isfinite(_config.initial_delta) || _config.initial_delta == REAL(0.0))
+			if (!std::isfinite(_config.initial_delta) || _config.initial_delta == static_cast<MML::Real>(0.0))
 				throw MultidimOptimizationInputError("BoxConstrainedNelderMead initial_delta must be finite and non-zero");
 		}
 
@@ -98,28 +98,24 @@ namespace MML::Optimization
 		const MultidimOptimizationConfig& config() const noexcept { return _config; }
 
 		template<int N>
-		MultidimMinimizationResult Minimize(const IScalarFunction<N>& func,
-			const VectorN<Real, N>& start,
-			const BoundConstraints& bounds) const
-		{
+		MultidimOptimizationResult Minimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
+																				const BoundConstraints& bounds) const {
 			Vector<Real> deltas(N, _config.initial_delta);
 			return Minimize(func, start, bounds, deltas);
 		}
 
 		template<int N>
-		MultidimMinimizationResult Minimize(const IScalarFunction<N>& func,
-			const VectorN<Real, N>& start,
-			const BoundConstraints& bounds,
-			const Vector<Real>& deltas) const
-		{
+		MultidimOptimizationResult Minimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start, const BoundConstraints& bounds,
+																				const Vector<Real>& deltas) const {
 			validateConfig();
 			bounds.Project(start); // dimension validation
 			AlgorithmTimer timer;
 
-			Matrix<Real> simplex = Detail::BuildBoundedSimplex(start, bounds, deltas);
+			ValidateVectorFinite<N>(start, "BoxConstrainedNelderMead starting point");
 			Detail::ProjectedScalarFunction<N> projectedFunc(func, bounds);
 			NelderMead optimizer(_config.tolerance, _config.max_iterations);
-			MultidimMinimizationResult result = optimizer.Minimize(projectedFunc, simplex);
+			MultidimOptimizationResult result = optimizer.MinimizeWithRestarts<N>(projectedFunc, start,
+				[&](const VectorN<Real, N>& point) { return Detail::BuildBoundedSimplex(point, bounds, deltas); });
 
 			VectorN<Real, N> rawXmin;
 			for (int component = 0; component < N; ++component)
@@ -129,36 +125,33 @@ namespace MML::Optimization
 			result.xmin = Vector<Real>(N);
 			for (int component = 0; component < N; ++component)
 				result.xmin[component] = projectedXmin[component];
+			if (result.function_evaluations == std::numeric_limits<int>::max())
+				throw MultidimOptimizationError("BoxConstrainedNelderMead: function evaluation counter overflow");
+			++result.function_evaluations;
 			result.fmin = func(projectedXmin);
 			ValidateMultidimFunctionValue(result.fmin, "BoxConstrainedNelderMead final evaluation");
 			result.algorithm_name = "BoxConstrainedNelderMead";
 			result.elapsed_time_ms = timer.elapsed_ms();
-			result.function_evaluations = optimizer.getNumFuncEvals() + 1;
 			if (!result.converged) {
 				result.status = AlgorithmStatus::MaxIterationsExceeded;
-				result.error_message = "Box-constrained Nelder-Mead did not converge within " + std::to_string(_config.max_iterations) + " iterations";
+				result.error_message = "Box-constrained Nelder-Mead did not converge within evaluation threshold/iteration cap " + std::to_string(_config.max_iterations);
 			}
 			return result;
 		}
 	};
 
 	template<int N>
-	MultidimMinimizationResult BoxConstrainedNelderMeadMinimize(const IScalarFunction<N>& func,
-		const VectorN<Real, N>& start,
-		const BoundConstraints& bounds,
-		const MultidimOptimizationConfig& config = MultidimOptimizationConfig())
-	{
+	MultidimOptimizationResult BoxConstrainedNelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
+																															const BoundConstraints& bounds,
+																															const MultidimOptimizationConfig& config = MultidimOptimizationConfig()) {
 		BoxConstrainedNelderMead optimizer(config);
 		return optimizer.Minimize(func, start, bounds);
 	}
 
 	template<int N>
-	MultidimMinimizationResult BoxConstrainedNelderMeadMinimize(const IScalarFunction<N>& func,
-		const VectorN<Real, N>& start,
-		const BoundConstraints& bounds,
-		const Vector<Real>& deltas,
-		const MultidimOptimizationConfig& config = MultidimOptimizationConfig())
-	{
+	MultidimOptimizationResult BoxConstrainedNelderMeadMinimize(const IScalarFunction<N>& func, const VectorN<Real, N>& start,
+																															const BoundConstraints& bounds, const Vector<Real>& deltas,
+																															const MultidimOptimizationConfig& config = MultidimOptimizationConfig()) {
 		BoxConstrainedNelderMead optimizer(config);
 		return optimizer.Minimize(func, start, bounds, deltas);
 	}

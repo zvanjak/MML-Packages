@@ -8,7 +8,7 @@
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://isocpp.org/std/the-standard)
 [![Packages](https://img.shields.io/badge/packages-6-orange.svg)](#-the-packages)
-[![Built on MML](https://img.shields.io/badge/built%20on-MML%202.0-9cf.svg)](https://github.com/zvanjak/MML)
+[![Built on MML](https://img.shields.io/badge/built%20on-MML%202.1-9cf.svg)](https://github.com/zvanjak/MML)
 [![License](https://img.shields.io/badge/license-free%20personal%2Feducation%20%7C%20commercial%20paid-blue.svg)](LICENSE.md)
 
 [![Windows released package](https://github.com/zvanjak/MML-Packages/actions/workflows/release-windows.yml/badge.svg)](https://github.com/zvanjak/MML-Packages/actions/workflows/release-windows.yml)
@@ -44,17 +44,29 @@ This is an early 0.1 series: APIs and supported environments may change before 1
 | 📈 [**Fourier**](docs/README_Fourier.md) | Spectral and signal analysis | Fourier series, spectrum analysis, convolution, correlation, orthogonal Fourier bases |
 | 📊 [**Statistics**](docs/README_Statistics.md) | Data and inferential statistics | Data descriptors, random generators, time series, hypothesis tests, confidence intervals, rank correlation |
 | 🧮 [**Symbolic**](docs/README_Symbolic.md) | Symbolic computing and automatic differentiation | Expression trees, simplification, automatic differentiation, expression parsing, code generation |
-| 🔗 [**mml_ext**](include/mml_ext/) | Extensions to MML Core | Spectral graph analytics (PageRank, centralities) and field-line tracing; headers, not a sixth package library |
+| 🔗 [**mml_ext**](include/mml_ext/) | Extensions to MML Core | Everything that moved out of MML Core: graphs and graph algorithms, linear programming, Lie groups, typed differential geometry and forms, geodesics, vector and function spaces, discrete algebra, combinatorics, number theory and rationals, plus spectral graph analytics and field-line tracing; header-only, not a sixth package library |
 
 ---
 
 ## 🚀 Quick Start
 
-1. Download your platform archive and `SHA256SUMS` from [Releases](https://github.com/zvanjak/MML-Packages/releases). The current first public release is [`v0.1.0`](https://github.com/zvanjak/MML-Packages/releases/tag/v0.1.0).
+1. Download your platform archive and `SHA256SUMS` from [Releases](https://github.com/zvanjak/MML-Packages/releases). The current release is [`v0.1.1`](https://github.com/zvanjak/MML-Packages/releases/tag/v0.1.1), which bundles MML Core 2.1.
 2. Verify the archive's checksum, extract it, and use the extracted directory as your installation prefix. Keep its headers and libraries together.
 3. Point CMake at that prefix and link `MML::Packages` for all five libraries, or an individual target such as `MML::Optimization`. The [binary installation guide](docs/Binary_Release.md) covers the exact toolchains, ABI requirements, and checksum commands.
 
-For a taste of the API, this runs NSGA-II on a small ZDT1-style bi-objective optimization problem:
+### Using only `mml_ext`
+
+`mml_ext` is header-only, so it needs no compiled library. With an installed release, link `MML::Ext`. Without one, clone this repository next to [MML 2.1](https://github.com/zvanjak/MML) and add both to the include path:
+
+```sh
+g++ -std=c++20 -O2 main.cpp -I/path/to/MML-Packages/include -I/path/to/MML -o main
+```
+
+Code written for the older MML headers only needs the include prefix changed from `mml/` to `mml_ext/`; namespaces are the same. The one renamed header is the Lie group aggregate, now `mml_ext/base/LieGroups_base.h`. Use the modular `mml/...` headers alongside `mml_ext`, not the single header `MML.h`. See the [`mml_ext` guides](docs/mml_ext/) and [demos](docs_demos/mml_ext/).
+
+### Optimization example
+
+For a taste of the package API, this runs NSGA-II on a small ZDT1-style bi-objective optimization problem:
 
 ```cpp
 #include <mml/MMLBase.h>
@@ -153,10 +165,11 @@ Pass the actual extracted directory as `MML_INSTALLED_PREFIX`. On multi-configur
 ## Documentation
 
 - [Package documentation](docs/) covers each domain and its APIs.
+- [`mml_ext` guides](docs/mml_ext/) cover the features that moved out of MML Core, with cookbooks for graphs, geometry, linear programming, discrete algebra and exact arithmetic.
 - [Runnable documentation demos](docs_demos/) back the examples; start with the [PDE gallery](docs/pde/Examples_Gallery.md) or the [optimization guides](docs/README_Optimization.md).
 - [Binary installation](docs/Binary_Release.md) covers toolchains, CMake targets, checksums, and the release manifest.
 - Read the release notes and `share/mml-packages/release-manifest.json` that accompany each archive rather than assuming another release's toolchain details apply.
 
 ## License
 
-MML Packages and the bundled MML Core are MIT licensed. Binary archives contain both license notices under `licenses/`; keep them with redistributed copies. The [MML Core notice](licenses/MML-Core-LICENSE.md) is also available in this checkout.
+MML Packages is released under the [MML-Packages License](LICENSE.md): free for personal, educational and non-commercial academic use; commercial use needs a paid license. The bundled MML Core is MIT licensed, and the headers that moved from MML Core to `mml_ext` keep their MIT notices, see the [MML Core notice](licenses/MML-Core-LICENSE.md). Binary archives contain both license texts under `licenses/`; keep them with redistributed copies.

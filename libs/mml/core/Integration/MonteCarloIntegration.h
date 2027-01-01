@@ -14,7 +14,9 @@
 #define MML_MONTE_CARLO_INTEGRATION_H
 
 #include <mml/MMLBase.h>
+#include <algorithm>
 #include <mml/base/AlgorithmTypes.h>
+#include <mml/core/Integration/IntegrationBase.h>
 #include <mml/base/Random.h>
 #include <mml/base/QuasiRandom.h>
 #include <mml/interfaces/IFunction.h>
@@ -22,6 +24,9 @@
 
 #include <numeric>
 #include <cmath>
+#include <cstddef>
+#include <limits>
+#include <type_traits>
 
 namespace MML 
 {
@@ -31,6 +36,7 @@ namespace MML
 		inline Real ValidateMonteCarloBounds(const VectorN<Real, N>& lower, const VectorN<Real, N>& upper, const char* algorithmName)
 		{
 			Real volume = 1.0;
+			bool zeroWidth = false;
 			for (int d = 0; d < N; ++d) {
 				if (!std::isfinite(lower[d]) || !std::isfinite(upper[d])) {
 					throw ArgumentError(std::string(algorithmName) + ": bounds must be finite");
@@ -38,7 +44,16 @@ namespace MML
 				if (upper[d] < lower[d]) {
 					throw ArgumentError(std::string(algorithmName) + ": upper bounds must be greater than or equal to lower bounds");
 				}
-				volume *= (upper[d] - lower[d]);
+				const Real width = upper[d] - lower[d];
+				if (!std::isfinite(width))
+					throw NumericalMethodError(std::string(algorithmName) + ": domain width is not representable");
+				zeroWidth = zeroWidth || width == 0;
+			}
+			if (zeroWidth) return 0;
+			for (int d = 0; d < N; ++d) {
+				volume *= upper[d] - lower[d];
+				if (!std::isfinite(volume) || volume == 0)
+					throw NumericalMethodError(std::string(algorithmName) + ": domain volume is not representable");
 			}
 			return volume;
 		}
@@ -47,19 +62,66 @@ namespace MML
 		{
 			return std::max(Real(0.0), variance);
 		}
+
+		/// Welford's online mean/variance (Knuth TAOCP vol. 2, 4.2.2). Numerically stable where
+		/// E[f^2] - E[f]^2 suffers catastrophic cancellation for large |mean| relative to spread
+		/// (analysis v4, CORE C7: the clamp to zero was hiding exactly that failure mode).
+		struct WelfordAccumulator
+		{
+			// Double can represent every squared float deviation, including subnormals.
+			using Moment = std::conditional_t<std::is_same_v<Real, float>, double, Real>;
+			std::size_t count = 0;
+			Real mean = 0.0;
+			Moment m2 = 0.0;   ///< Sum of squared deviations from the running mean
+
+			void add(Real x)
+			{
+				if (!std::isfinite(x))
+					throw NumericalMethodError("Monte Carlo: non-finite integrand value");
+				++count;
+				const Real delta = x - mean;
+				mean += delta / static_cast<Real>(count);
+				m2 += Moment(delta) * Moment(x - mean);
+				if (!std::isfinite(mean) || !std::isfinite(m2))
+					throw NumericalMethodError("Monte Carlo: sample statistics overflow");
+			}
+
+			/// Chan-Golub-LeVeque parallel variance merge; includes between-block variation.
+			void merge(const WelfordAccumulator& other) {
+				if (other.count == 0) return;
+				if (count == 0) { *this = other; return; }
+				const size_t total = count + other.count;
+				const Real delta = other.mean - mean;
+				m2 += other.m2 + Moment(delta) * Moment(delta) * (Moment(count) * (Moment(other.count) / Moment(total)));
+				mean += delta * (Real(other.count) / Real(total));
+				count = total;
+				if (!std::isfinite(mean) || !std::isfinite(m2))
+					throw NumericalMethodError("Monte Carlo: merged sample statistics overflow");
+			}
+
+			/// Unbiased sample variance (n - 1); 0 for fewer than two samples
+			Real sampleVariance() const {
+				const Real variance = count > 1 ? Real(m2 / Moment(count - 1)) : Real(0);
+				if (!std::isfinite(variance))
+					throw NumericalMethodError("Monte Carlo: sample variance overflow");
+				return variance;
+			}
+			/// Standard error of the mean, sqrt(s^2 / n)
+			Real standardError() const { return count > 1 ? Real(std::sqrt(m2 / Moment(count - 1) / Moment(count))) : Real(0.0); }
+		};
 	}
 
 	//////////////////////////////////////////////////////////////////////////
 	/// @brief Result of a Monte Carlo integration
 	/// @note For production code, check error_estimate, variance, and converged!
 	//////////////////////////////////////////////////////////////////////////
-	struct MonteCarloResult : public EvaluationResultBase
+	struct MonteCarloResult : public IntegrationResult
 	{
-		Real value = 0.0;				 ///< Estimated integral value
-		Real error_estimate = 0.0; ///< Statistical error estimate (standard error)
-		Real variance = 0.0;			 ///< Sample variance
+		// value, error_estimate (standard error), converged, status, function_evaluations: IntegrationResult
+		Real variance = 0.0;			 ///< Sample variance; stratified: variance of the unscaled mean estimator
 		size_t samples_used = 0; ///< Number of samples actually used
-		bool converged = false;		 ///< Whether error is below requested tolerance
+
+		MonteCarloResult() { error_estimated = true; iterations = 1; }
 	};
 
 	//////////////////////////////////////////////////////////////////////////
@@ -67,9 +129,10 @@ namespace MML
 	//////////////////////////////////////////////////////////////////////////
 	struct MonteCarloConfig {
 		size_t num_samples = 100000; ///< Number of random samples
-		Real target_error = 1e-3;		 ///< Target relative error (for adaptive)
+		Real target_error = Precision::MonteCarloTargetRelativeError;		 ///< Target relative error (for adaptive)
 		unsigned int seed = 0;			 ///< Random seed (0 = use random_device)
 		bool use_antithetic = false; ///< Use antithetic variates for variance reduction
+		Real absolute_error = 0; ///< Absolute standard-error target; zero requests relative-only testing.
 
 		MonteCarloConfig& samples(size_t n) {
 			num_samples = n;
@@ -88,6 +151,37 @@ namespace MML
 			return *this;
 		}
 	};
+
+	namespace Detail {
+		inline void ValidateMonteCarloConfig(const MonteCarloConfig& config) {
+			if (config.num_samples > static_cast<size_t>(std::numeric_limits<int>::max()))
+				throw ArgumentError("Monte Carlo sample count exceeds diagnostic counter range");
+			if (config.num_samples < (config.use_antithetic ? size_t(4) : size_t(2)) ||
+				(config.use_antithetic && config.num_samples % 2 != 0))
+				throw ArgumentError("Monte Carlo requires two independent samples, or an even budget of at least four antithetic evaluations");
+			if (!std::isfinite(config.target_error) || config.target_error <= 0 ||
+				!std::isfinite(config.absolute_error) || config.absolute_error < 0)
+				throw ArgumentError("Monte Carlo requires a positive finite relative target and nonnegative finite absolute target");
+		}
+
+		inline MonteCarloResult FinishMonteCarlo(const WelfordAccumulator& stats, Real volume,
+			size_t evaluations, const MonteCarloConfig& config) {
+			MonteCarloResult result;
+			result.value = volume * stats.mean;
+			result.error_estimate = volume * stats.standardError();
+			result.variance = stats.sampleVariance();
+			result.samples_used = evaluations;
+			result.function_evaluations = static_cast<int>(evaluations);
+			if (!std::isfinite(result.value) || !std::isfinite(result.error_estimate))
+				throw NumericalMethodError("Monte Carlo: integral or standard error overflow");
+			result.converged = result.error_estimate <= std::max(config.absolute_error,
+				config.target_error * std::abs(result.value));
+			result.status = result.converged ? AlgorithmStatus::Success : AlgorithmStatus::MaxIterationsExceeded;
+			if (!result.converged)
+				result.error_message = "Monte Carlo sample budget exhausted before the standard-error target was met";
+			return result;
+		}
+	}
 
 	//////////////////////////////////////////////////////////////////////////
 	/// @brief Plain Monte Carlo integrator for N-dimensional integrals
@@ -121,23 +215,17 @@ namespace MML
 															 const MonteCarloConfig& config = MonteCarloConfig()) {
 			AlgorithmTimer timer;
 
-			if (config.num_samples == 0) {
-				throw ArgumentError("MonteCarloIntegrator: num_samples must be positive");
-			}
-			if (config.use_antithetic && config.num_samples < 2) {
-				throw ArgumentError("MonteCarloIntegrator: antithetic sampling requires at least two samples");
-			}
-			if (!std::isfinite(config.target_error) || config.target_error <= 0.0) {
-				throw ArgumentError("MonteCarloIntegrator: target_error must be finite and positive");
-			}
+			Detail::ValidateMonteCarloConfig(config);
 
 			// Compute volume of integration domain
 			Real volume = Detail::ValidateMonteCarloBounds(lower, upper, "MonteCarloIntegrator");
 
 			if (volume == 0.0) {
 				MonteCarloResult r;
-				r.converged = true;
-				r.status = AlgorithmStatus::Success;
+				// Measure-zero domain: the integral is exactly 0 by construction, nothing was sampled or checked
+				r.converged = false;
+				r.error_estimate = 0.0;   // exact, not a placeholder
+				r.status = AlgorithmStatus::Completed;
 				r.algorithm_name = "MonteCarloIntegrator";
 				r.elapsed_time_ms = timer.elapsed_ms();
 				return r;
@@ -148,36 +236,30 @@ namespace MML
 				Random::SetSeed(config.seed);
 			}
 
-			// Accumulate sum and sum of squares for variance estimation
-			Real sum = 0.0;
-			Real sum_sq = 0.0;
+			// Welford running mean / variance (stable; see Detail::WelfordAccumulator)
+			Detail::WelfordAccumulator stats;
 			size_t n = config.num_samples;
 
 			VectorN<Real, N> point;
 
 			if (config.use_antithetic) {
+				VectorN<Real, N> reflected;
 				// Antithetic variates: use both x and (1-x) to reduce variance
-				n = (n / 2) * 2; // Ensure even number
 				for (size_t i = 0; i < n; i += 2) {
 					// Generate random point
 					for (int d = 0; d < N; ++d) {
 						Real u = Random::UniformReal(0.0, 1.0);
-						point[d] = lower[d] + u * (upper[d] - lower[d]);
+						point[d] = std::lerp(lower[d], upper[d], u);
+						reflected[d] = std::lerp(lower[d], upper[d], Real(1) - u);
 					}
 					Real f1 = func(point);
-
-					// Antithetic point
-					for (int d = 0; d < N; ++d) {
-						point[d] = lower[d] + upper[d] - point[d]; // Reflect
-					}
-					Real f2 = func(point);
+					IntegrationDetail::RequireFinite(f1, "Monte Carlo integrand");
+					Real f2 = func(reflected);
+					IntegrationDetail::RequireFinite(f2, "Monte Carlo antithetic integrand");
 
 					// Average the pair
-					Real f_avg = 0.5 * (f1 + f2);
-					sum += f_avg;
-					sum_sq += f_avg * f_avg;
+					stats.add(f1 / Real(2) + f2 / Real(2));
 				}
-				n /= 2; // We have n/2 averaged samples
 			} else {
 				// Standard Monte Carlo
 				for (size_t i = 0; i < n; ++i) {
@@ -187,36 +269,11 @@ namespace MML
 						point[d] = lower[d] + u * (upper[d] - lower[d]);
 					}
 
-					Real f_val = func(point);
-					sum += f_val;
-					sum_sq += f_val * f_val;
+					stats.add(func(point));
 				}
 			}
 
-			// Compute statistics
-			Real mean = sum / n;
-			Real mean_sq = sum_sq / n;
-			Real variance = Detail::ClampMonteCarloVariance(mean_sq - mean * mean);
-
-			// Standard error of the mean
-			Real std_error = std::sqrt(variance / n);
-
-			// Integral estimate = volume * mean
-			Real integral = volume * mean;
-			Real error = volume * std_error;
-
-			// Check convergence against target
-			bool converged =
-				(std::abs(integral) < PrecisionValues<Real>::DivisionSafetyThreshold) || (error / std::abs(integral) < config.target_error);
-
-			MonteCarloResult result;
-			result.value = integral;
-			result.error_estimate = error;
-			result.variance = variance;
-			result.samples_used = config.use_antithetic ? n * 2 : n;
-			result.converged = converged;
-			result.function_evaluations = static_cast<int>(result.samples_used);
-			result.status = AlgorithmStatus::Success;
+			auto result = Detail::FinishMonteCarlo(stats, volume, config.num_samples, config);
 			result.algorithm_name = "MonteCarloIntegrator";
 			result.elapsed_time_ms = timer.elapsed_ms();
 			return result;
@@ -242,28 +299,30 @@ namespace MML
 			AlgorithmTimer timer;
 			if (numSamples == 0)
 				throw ArgumentError("MonteCarloIntegrator: numSamples must be positive");
+			if (numSamples > static_cast<size_t>(std::numeric_limits<int>::max()))
+				throw ResourceLimitError("QuasiMonteCarloIntegrator: sample count exceeds diagnostic counter range");
 
 			Real volume = Detail::ValidateMonteCarloBounds(lower, upper, "QuasiMonteCarloIntegrator");
 			if (volume == 0.0) {
 				MonteCarloResult r;
-				r.converged = true;
-				r.status = AlgorithmStatus::Success;
+				// Measure-zero domain: the integral is exactly 0 by construction, nothing was sampled or checked
+				r.converged = false;
+				r.error_estimate = 0.0;   // exact, not a placeholder
+				r.status = AlgorithmStatus::Completed;
 				r.algorithm_name = "QuasiMonteCarloIntegrator";
 				r.elapsed_time_ms = timer.elapsed_ms();
 				return r;
 			}
 
-			Real sum = 0.0, sum_sq = 0.0;
+			Detail::WelfordAccumulator stats;
 			VectorN<Real, N> u, point;
 
 			auto accumulate = [&](auto& seq) {
 				for (size_t i = 0; i < numSamples; ++i) {
 					seq.Next(&u[0]);
 					for (int d = 0; d < N; ++d)
-						point[d] = lower[d] + u[d] * (upper[d] - lower[d]);
-					Real f = func(point);
-					sum += f;
-					sum_sq += f * f;
+						point[d] = std::lerp(lower[d], upper[d], u[d]);
+					stats.add(func(point));
 				}
 			};
 
@@ -275,19 +334,27 @@ namespace MML
 				accumulate(seq);
 			}
 
-			Real mean = sum / numSamples;
-			Real mean_sq = sum_sq / numSamples;
-			Real variance = Detail::ClampMonteCarloVariance(mean_sq - mean * mean);
-			Real std_error = std::sqrt(variance / numSamples);
+			Real mean = stats.mean;
+			Real variance = stats.sampleVariance();
+			Real std_error = stats.standardError();
 
 			MonteCarloResult result;
 			result.value = volume * mean;
 			result.error_estimate = volume * std_error;   // heuristic, not a rigorous QMC bound
+			IntegrationDetail::RequireFinite(result.value, "QuasiMonteCarloIntegrator");
+			if (numSamples > 1) {
+				IntegrationDetail::RequireFinite(result.error_estimate, "QuasiMonteCarloIntegrator error");
+				IntegrationDetail::RequireFinite(variance, "QuasiMonteCarloIntegrator variance");
+			} else {
+				result.error_estimated = false;
+				result.error_estimate = NoEstimate;
+			}
 			result.variance = variance;
 			result.samples_used = numSamples;
 			result.function_evaluations = static_cast<int>(numSamples);
-			result.converged = true;
-			result.status = AlgorithmStatus::Success;
+			// Fixed sample count: no tolerance was checked (RESULT_POLICY: Completed with a statistical estimate)
+			result.converged = false;
+			result.status = AlgorithmStatus::Completed;
 			result.algorithm_name = "QuasiMonteCarloIntegrator";
 			result.elapsed_time_ms = timer.elapsed_ms();
 			return result;
@@ -353,41 +420,38 @@ namespace MML
 				throw ArgumentError("StratifiedMonteCarloIntegrator: samples_per_stratum must be positive");
 			}
 
-			if (seed != 0) {
-				Random::SetSeed(seed);
-			}
-
 			// Compute total volume
 			Real volume = Detail::ValidateMonteCarloBounds(lower, upper, "StratifiedMonteCarloIntegrator");
-			VectorN<Real, N> delta;
-			for (int d = 0; d < N; ++d) {
-				delta[d] = (upper[d] - lower[d]) / strata_per_dim;
-			}
 
 			if (volume == 0.0) {
 				MonteCarloResult r;
-				r.converged = true;
-				r.status = AlgorithmStatus::Success;
+				// Measure-zero domain: the integral is exactly 0 by construction, nothing was sampled or checked
+				r.converged = false;
+				r.error_estimate = 0.0;   // exact, not a placeholder
+				r.status = AlgorithmStatus::Completed;
 				r.algorithm_name = "StratifiedMonteCarloIntegrator";
 				r.elapsed_time_ms = timer.elapsed_ms();
 				return r;
 			}
 
-			// Volume per stratum
-			Real stratum_volume = volume;
-			for (int d = 0; d < N; ++d) {
-				stratum_volume /= strata_per_dim;
-			}
-
 			// Total number of strata
+			const size_t counterLimit = static_cast<size_t>(std::numeric_limits<int>::max());
 			size_t total_strata = 1;
 			for (int d = 0; d < N; ++d) {
-				total_strata *= strata_per_dim;
+				if (total_strata > counterLimit / static_cast<size_t>(strata_per_dim))
+					throw ResourceLimitError("StratifiedMonteCarloIntegrator: stratum count exceeds diagnostic counter range");
+				total_strata *= static_cast<size_t>(strata_per_dim);
+			}
+			if (total_strata > counterLimit / static_cast<size_t>(samples_per_stratum))
+				throw ResourceLimitError("StratifiedMonteCarloIntegrator: sample count exceeds diagnostic counter range");
+			const size_t total_samples = total_strata * static_cast<size_t>(samples_per_stratum);
+
+			if (seed != 0) {
+				Random::SetSeed(seed);
 			}
 
-			Real sum = 0.0;
-			Real sum_sq = 0.0;
-			size_t total_samples = 0;
+			Real mean = 0;
+			Real standardError = 0;
 
 			// Iterate over all strata using N-digit base-strata_per_dim counter
 			std::vector<int> stratum_idx(N, 0);
@@ -396,26 +460,29 @@ namespace MML
 				// Compute stratum bounds
 				VectorN<Real, N> stratum_lower, stratum_upper;
 				for (int d = 0; d < N; ++d) {
-					stratum_lower[d] = lower[d] + stratum_idx[d] * delta[d];
-					stratum_upper[d] = stratum_lower[d] + delta[d];
+					stratum_lower[d] = std::lerp(lower[d], upper[d], Real(stratum_idx[d]) / Real(strata_per_dim));
+					stratum_upper[d] = std::lerp(lower[d], upper[d], Real(stratum_idx[d] + 1) / Real(strata_per_dim));
 				}
 
 				// Sample within stratum
-				Real stratum_sum = 0.0;
+				Detail::WelfordAccumulator stats;
 				VectorN<Real, N> point;
 
 				for (int i = 0; i < samples_per_stratum; ++i) {
 					for (int d = 0; d < N; ++d) {
 						Real u = Random::UniformReal(0.0, 1.0);
-						point[d] = stratum_lower[d] + u * delta[d];
+						point[d] = std::lerp(stratum_lower[d], stratum_upper[d], u);
 					}
-					stratum_sum += func(point);
+					stats.add(func(point));
 				}
 
-				Real stratum_mean = stratum_sum / samples_per_stratum;
-				sum += stratum_mean;
-				sum_sq += stratum_mean * stratum_mean;
-				total_samples += samples_per_stratum;
+				mean = std::lerp(mean, stats.mean, Real(1) / Real(s + 1));
+				// Var(mean) = sum_h s_h^2 / (n_h * H^2), for H equal-volume strata.
+				// Combine standard errors before squaring to avoid premature range loss.
+				if (samples_per_stratum > 1) {
+					const Real stratumError = stats.standardError() / Real(total_strata);
+					standardError = std::hypot(standardError, stratumError);
+				}
 
 				// Increment stratum index (N-digit counter)
 				for (int d = 0; d < N; ++d) {
@@ -426,28 +493,26 @@ namespace MML
 				}
 			}
 
-			// Compute result
-			Real mean = sum / total_strata;
-			Real mean_sq = sum_sq / total_strata;
-			Real variance = Detail::ClampMonteCarloVariance(mean_sq - mean * mean) / total_strata;
-			Real std_error = std::sqrt(variance);
-
-			Real integral = volume * mean;
-			Real error = volume * std_error;
-
-			bool converged = (std::abs(integral) < PrecisionValues<Real>::DivisionSafetyThreshold) ||
-											 (error / std::abs(integral) < PrecisionValues<Real>::DefaultToleranceStrict);
-
 			MonteCarloResult result;
-			result.value = integral;
-			result.error_estimate = error;
-			result.variance = variance;
+			result.value = volume * mean;
+			IntegrationDetail::RequireFinite(result.value, "StratifiedMonteCarloIntegrator");
 			result.samples_used = total_samples;
-			result.converged = converged;
 			result.function_evaluations = static_cast<int>(total_samples);
-			result.status = AlgorithmStatus::Success;
 			result.algorithm_name = "StratifiedMonteCarloIntegrator";
 			result.elapsed_time_ms = timer.elapsed_ms();
+			if (samples_per_stratum == 1) {
+				result.MarkFixedRule(static_cast<int>(total_samples));
+				result.variance = NoEstimate;
+				return result;
+			}
+			result.error_estimate = volume * standardError;
+			result.variance = standardError * standardError;
+			IntegrationDetail::RequireFinite(result.error_estimate, "StratifiedMonteCarloIntegrator error");
+			IntegrationDetail::RequireFinite(result.variance, "StratifiedMonteCarloIntegrator variance");
+			result.converged = result.error_estimate <= Precision::DefaultToleranceStrict * std::abs(result.value);
+			result.status = result.converged ? AlgorithmStatus::Success : AlgorithmStatus::MaxIterationsExceeded;
+			if (!result.converged)
+				result.error_message = "Stratified Monte Carlo sample budget exhausted before the standard-error target was met";
 			return result;
 		}
 	};
@@ -474,7 +539,9 @@ namespace MML
 		/// @param lower Lower bounds of bounding box
 		/// @param upper Upper bounds of bounding box
 		/// @param num_samples Number of random samples
-		/// @return MonteCarloResult with estimated volume
+		/// @return MonteCarloResult with estimated volume. If all points hit or all miss, the binomial
+		///         standard error is 0, which would claim an exact result; error_estimate then uses
+		///         the hit fraction (hits + 1) / (num_samples + 2), about bounding volume / num_samples.
 		MonteCarloResult estimateVolume(std::function<bool(const VectorN<Real, N>&)> indicator, const VectorN<Real, N>& lower,
 																		const VectorN<Real, N>& upper, size_t num_samples = 100000, unsigned int seed = 0) {
 			AlgorithmTimer timer;
@@ -482,6 +549,8 @@ namespace MML
 			if (num_samples == 0) {
 				throw ArgumentError("HitOrMissIntegrator: num_samples must be positive");
 			}
+			if (num_samples > static_cast<size_t>(std::numeric_limits<int>::max()))
+				throw ResourceLimitError("HitOrMissIntegrator: sample count exceeds diagnostic counter range");
 
 			if (seed != 0) {
 				Random::SetSeed(seed);
@@ -506,8 +575,13 @@ namespace MML
 			Real volume = bounding_volume * p;
 
 			// Binomial standard error
-			Real variance = Detail::ClampMonteCarloVariance(p * (1.0 - p));
-			Real std_error = std::sqrt(variance / num_samples);
+			Real variance = Detail::ClampMonteCarloVariance(p * (MML::Real(1.0) - p));
+			Real error_variance = variance;
+			if (hits == 0 || hits == num_samples) {
+				const Real smoothed = (Real(hits) + Real(1)) / (Real(num_samples) + Real(2));
+				error_variance = smoothed * ((Real(num_samples - hits) + Real(1)) / (Real(num_samples) + Real(2)));
+			}
+			Real std_error = std::sqrt(error_variance / num_samples);
 			Real error = bounding_volume * std_error;
 
 			MonteCarloResult result;
@@ -515,9 +589,10 @@ namespace MML
 			result.error_estimate = error;
 			result.variance = variance;
 			result.samples_used = num_samples;
-			result.converged = true;
+			// Fixed sample count: no tolerance was checked (RESULT_POLICY: Completed with a statistical estimate)
+			result.converged = false;
 			result.function_evaluations = static_cast<int>(num_samples);
-			result.status = AlgorithmStatus::Success;
+			result.status = AlgorithmStatus::Completed;
 			result.algorithm_name = "HitOrMissIntegrator";
 			result.elapsed_time_ms = timer.elapsed_ms();
 			return result;

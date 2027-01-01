@@ -62,35 +62,35 @@ namespace MML
 		/// @brief Gets vertex 3 (mutable)
 		Pnt3Cart& Pnt3()			 { return _pnt3; }
 
-		/// @brief Calculates the area using Heron's formula
+		/// @brief Calculates the area as half the magnitude of the edge cross product.
+		/// @note Heron's formula s(s-a)(s-b)(s-c) goes slightly negative in floating point for
+		///       needle-like or degenerate triangles and produced NaN (analysis v4, BASE D11);
+		///       the cross-product form is exact for degenerate input (0) and better conditioned.
 		Real Area() const
 		{
-			Real s = (A() + B() + C()) / 2.0;
-			return sqrt(s * (s - A()) * (s - B()) * (s - C()));
+			return MML::Real(0.5) * VectorProduct(Vec3Cart(_pnt1, _pnt2), Vec3Cart(_pnt1, _pnt3)).NormL2();
 		}
 
 		/// @brief Tests if this is a right triangle
-		bool IsRight(Real eps = Defaults::Triangle3DIsRightTolerance) const
+		bool IsRight(Real eps = Precision::Triangle3DIsRightTolerance) const
 		{
 			// Check if a^2 + b^2 = c^2 (Pythagorean theorem) with tolerance
 			Real a = A(), b = B(), c = C();
-			return (std::abs(a*a + b*b - c*c) < eps) || 
-						(std::abs(a*a + c*c - b*b) < eps) || 
-						(std::abs(b*b + c*c - a*a) < eps);
+			return detail::GeometryHasRightAngle(a, b, c, eps);
 		}
 		
 		/// @brief Tests if this is an isosceles triangle (two equal sides)
-		bool IsIsosceles(Real eps = Defaults::Triangle3DIsIsoscelesTolerance) const
+		bool IsIsosceles(Real eps = Precision::Triangle3DIsIsoscelesTolerance) const
 		{
 			Real a = A(), b = B(), c = C();
-			return (std::abs(a - b) < eps) || (std::abs(a - c) < eps) || (std::abs(b - c) < eps);
+			return detail::GeometryLengthsEqual(a, b, std::max({a, b, c}), eps) || detail::GeometryLengthsEqual(a, c, std::max({a, b, c}), eps) || detail::GeometryLengthsEqual(b, c, std::max({a, b, c}), eps);
 		}
 		
 		/// @brief Tests if this is an equilateral triangle (all sides equal)
-		bool IsEquilateral(Real eps = Defaults::Triangle3DIsEquilateralTolerance) const
+		bool IsEquilateral(Real eps = Precision::Triangle3DIsEquilateralTolerance) const
 		{
 			Real a = A(), b = B(), c = C();
-			return (std::abs(a - b) < eps) && (std::abs(a - c) < eps);
+			return detail::GeometryLengthsEqual(a, b, std::max({a, b, c}), eps) && detail::GeometryLengthsEqual(a, c, std::max({a, b, c}), eps);
 		}
 
 		/// @brief Gets the centroid (center of mass)
@@ -107,15 +107,27 @@ namespace MML
 
 		/// @brief Tests if a point is inside the triangle
 		/// @param pnt The point to test
-		/// @param eps Tolerance for boundary cases
-		/// @details Uses barycentric coordinates for containment testing
-		bool IsPointInside(const Pnt3Cart& pnt, Real eps = Defaults::Triangle3DIsPointInsideTolerance) const
+		/// @param eps Tolerance: maximum distance from the triangle's plane relative to its longest side, and
+		///            slack on the barycentric boundary tests
+		/// @details The point must lie in the plane of the triangle (within eps) AND have
+		///          barycentric coordinates in [0, 1]. Without the plane test every point whose
+		///          projection falls inside the triangle was reported inside (analysis v4, BASE D11).
+		bool IsPointInside(const Pnt3Cart& pnt, Real eps = Precision::Triangle3DIsPointInsideTolerance) const
 		{
-			// check if point is inside triangle using barycentric coordinates
 			Vec3Cart v0 = Vec3Cart(_pnt1, _pnt2);
 			Vec3Cart v1 = Vec3Cart(_pnt1, _pnt3);
 			Vec3Cart v2 = Vec3Cart(_pnt1, pnt);
-			
+
+			// Plane test: distance of pnt from the plane spanned by v0, v1
+			const Vec3Cart normal = VectorProduct(v0, v1);
+			const Real normalLength = normal.NormL2();
+			if (normalLength == 0.0)
+				return false; // degenerate triangle
+			const Real size = std::max({A(), B(), C()});
+			if (std::abs(ScalarProduct(normal, v2)) / normalLength > eps * size)
+				return false;
+
+			// Barycentric coordinates within the plane
 			Real d00 = ScalarProduct(v0, v0);
 			Real d01 = ScalarProduct(v0, v1);
 			Real d11 = ScalarProduct(v1, v1);
@@ -127,13 +139,11 @@ namespace MML
 				return false; // degenerate triangle
 			
 			Real v = (d11 * d20 - d01 * d21) / denom;
-			
-			if (v < 0.0 || v > 1.0)
+			if (v < -eps || v > 1.0 + eps)
 				return false;
 			
 			Real w = (d00 * d21 - d01 * d20) / denom;
-			
-			if (w < 0.0 || w > 1.0)
+			if (w < -eps || w > 1.0 + eps)
 				return false;
 			
 			return (v + w <= 1.0 + eps); // allow for small numerical errors
@@ -144,7 +154,7 @@ namespace MML
 	/// @details Extends Triangle3D to implement IParametricSurface interface.
 	///          Establishes a local coordinate system for parametric mapping.
 	///          The longest side is used as the base for the local x-axis.
-	class TriangleSurface3D : public Triangle3D, IParametricSurface<3>
+	class TriangleSurface3D : public Triangle3D, public IParametricSurface<3>
 	{
 	public:
 		Real _minX, _maxX, _minY, _maxY;
@@ -197,14 +207,14 @@ namespace MML
 
 			// calculate local coordinate system
 			// we will take x-axis to be from pnt1 to pnt2
-			_localX = Vec3Cart(pnt1, pnt2).GetAsUnitVector();
+			_localX = Vec3Cart(pnt1, pnt2).Normalized();
 
 			// we will calculate y-axis as following
 			// calculate perpendicular vector to x-axis, that goes through pnt3
 			Line3D	 lineX(pnt1, pnt2);
 			Pnt3Cart pntOnLine = lineX.NearestPointOnLine(pnt3);
 
-			_localY = Vec3Cart(pntOnLine, pnt3).GetAsUnitVector();
+			_localY = Vec3Cart(pntOnLine, pnt3).Normalized();
 
 			_minX = 0.0;
 			_maxX = pnt1.Dist(pnt2);
@@ -212,7 +222,7 @@ namespace MML
 			_maxY = pntOnLine.Dist(pnt3);
 			_pnt3XCoord = pntOnLine.Dist(pnt1);
 
-			_normal = VectorProduct(_localX, _localY).GetAsUnitVector();
+			_normal = VectorProduct(_localX, _localY).Normalized();
 
 			_origin = pnt1;
 		}
@@ -244,8 +254,8 @@ namespace MML
 		}
 	};
 
-	/// @brief Rectangular parametric surface in 3D
-	/// @details Represents a planar rectangular region in 3D space.
+	/// @brief Planar quadrilateral surface on a rectangular parameter domain
+	/// @details Uses bilinear interpolation between four cyclically ordered corners.
 	///          Implements IParametricSurfaceRect interface for integration and analysis.
 	///          All four corners must be coplanar.
 	class RectSurface3D : public IParametricSurfaceRect<3>
@@ -260,34 +270,34 @@ namespace MML
 		/// @brief Default constructor
 		RectSurface3D() {}
 		
-		/// @brief Constructs a rectangular surface from four coplanar corners
+		/// @brief Constructs a planar quadrilateral from four coplanar corners in boundary order
 		/// @param pnt1 First corner
 		/// @param pnt2 Second corner (along x-direction from pnt1)
 		/// @param pnt3 Third corner (diagonal from pnt1)
 		/// @param pnt4 Fourth corner (along y-direction from pnt1)
-		/// @throws GeometryError if points are not coplanar
+		/// @throws GeometryError for nonfinite, degenerate, noncoplanar or unrepresentable parameter geometry
 		RectSurface3D(Pnt3Cart pnt1, Pnt3Cart pnt2, Pnt3Cart pnt3, Pnt3Cart pnt4)
 			: _pnt1(pnt1), _pnt2(pnt2), _pnt3(pnt3), _pnt4(pnt4)
 		{
-			// Validate coplanarity: all 4 points must lie in the same plane
-			Plane3D plane(pnt1, pnt2, pnt3);
-			if (!plane.IsPointOnPlane(pnt4))
+			const auto normal = detail::GeometryCrossProduct(pnt1, pnt2, pnt1, pnt3).Unit();
+			const Real lenX = _pnt1.Dist(_pnt2);
+			const Real lenY = _pnt1.Dist(_pnt4);
+			_localX = detail::GeometryUnitDirection<3>(Vec3Cart(_pnt1, _pnt2));
+			_localY = detail::GeometryUnitDirection<3>(Vec3Cart(_pnt1, _pnt4));
+			const auto relativeEdge = Vec3Cart(pnt1, pnt4) / std::max(lenX, lenY);
+			if (std::abs(Utils::ScalarProduct(normal, relativeEdge)) >= Precision::Plane3DIsPointOnPlaneTolerance)
 				throw GeometryError("RectSurface3D ctor - points are not coplanar");
+			(void)getNormal();
 
-			// podesiti min i max
-			Real lenX = _pnt1.Dist(_pnt2);
-			Real lenY = _pnt1.Dist(_pnt4);
 			_minX = -lenX / 2;
 			_maxX = lenX / 2;
 			_minY = -lenY / 2;
 			_maxY = lenY / 2;
+			if (_maxX == 0 || _maxY == 0)
+				throw GeometryError("RectSurface3D ctor - parameter range is not representable");
 
-			// calculate center
-			_center = (_pnt1 + _pnt2 + _pnt3 + _pnt4) / 4.0;
-
-			// calculate local coordinate system
-			_localX = Vec3Cart(_pnt1, _pnt2).GetAsUnitVector();
-			_localY = Vec3Cart(_pnt1, _pnt4).GetAsUnitVector();
+			_center = detail::GeometryMidpoint(detail::GeometryMidpoint(_pnt1, _pnt2),
+				detail::GeometryMidpoint(_pnt3, _pnt4));
 		}
 
 		/// @brief Gets minimum u parameter
@@ -301,23 +311,27 @@ namespace MML
 
 		/// @brief Gets the surface normal vector
 		Vec3Cart getNormal() const {
-			return VectorProduct(Vec3Cart(_pnt1, _pnt2), Vec3Cart(_pnt1, _pnt4)).GetAsUnitVector();
+			return detail::GeometryCrossProduct(_pnt1, _pnt2, _pnt1, _pnt4).Unit();
 		}
 		
-		/// @brief Gets the center point
+		/// @brief Gets the parameter-center point (the average of the four vertices)
 		Pnt3Cart getCenter() const { return _center; }
 
-		/// @brief Gets the area of the rectangle
+		/// @brief Gets the area of the planar quadrilateral
 		Real getArea() const {
-			return VectorProduct(Vec3Cart(_pnt1, _pnt2), Vec3Cart(_pnt1, _pnt4)).NormL2();
+			return detail::GeometryCrossProduct(_pnt1, _pnt3, _pnt2, _pnt4).HalfMagnitude();
 		}
 		
 		/// @brief Evaluates the surface at parameters (u, w)
-		/// @param u First parameter (along local x-axis)
-		/// @param w Second parameter (along local y-axis)
+		/// @param u First coordinate in the rectangular parameter domain
+		/// @param w Second coordinate in the rectangular parameter domain
 		/// @return 3D point on the surface
 		VectorN<Real, 3> operator()(Real u, Real w) const {
-			Pnt3Cart ret = _center + u * _localX + w * _localY;
+			const Real s = (u - _minX) / (_maxX - _minX);
+			const Real t = (w - _minY) / (_maxY - _minY);
+			const Pnt3Cart lower = _pnt1 + s * Vec3Cart(_pnt1, _pnt2);
+			const Pnt3Cart upper = _pnt4 + s * Vec3Cart(_pnt4, _pnt3);
+			const Pnt3Cart ret = lower + t * Vec3Cart(lower, upper);
 			return VectorN<Real, 3>({ ret.X(), ret.Y(), ret.Z() });
 		}
 	};

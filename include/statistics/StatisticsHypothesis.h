@@ -9,6 +9,7 @@
 #if !defined MML_HYPOTHESIS_TESTING_H
 #define MML_HYPOTHESIS_TESTING_H
 
+#include <mml/MMLExceptions.h>
 #include <mml/algorithms/Statistics.h>
 #include <mml/algorithms/Statistics/StatisticsBase.h>
 #include <mml/algorithms/Statistics/Distributions.h>
@@ -191,6 +192,8 @@ namespace MML
 		/******************************************************************************/
 
 		/// Detailed variant of OneSampleTTest
+		/// Non-finite computed outputs report NumericalInstability when check_finite
+		/// is enabled; disabling it retains IEEE propagation without relaxing size checks.
 		MML_STATISTICS_API HypothesisTestDetailedResult OneSampleTTestDetailed(
 			const Vector<Real>& sample,
 			Real mu0,

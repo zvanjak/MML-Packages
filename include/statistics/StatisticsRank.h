@@ -10,6 +10,7 @@
 #if !defined MML_RANK_CORRELATION_H
 #define MML_RANK_CORRELATION_H
 
+#include <mml/MMLExceptions.h>
 #include <mml/algorithms/Statistics.h>
 #include <mml/algorithms/Statistics/StatisticsBase.h>
 

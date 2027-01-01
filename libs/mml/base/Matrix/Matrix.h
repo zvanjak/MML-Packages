@@ -12,7 +12,9 @@
 #if !defined MML_MATRIX_H
 #define MML_MATRIX_H
 
+#include <mml/base/PrintFormatting.h>
 #include <memory>
+#include <array>
 #include <vector>
 #include <algorithm>
 #include <iomanip>
@@ -20,8 +22,10 @@
 #include <sstream>
 #include <complex>
 #include <type_traits>
+#include <limits>
 
 #include <mml/MMLBase.h>
+#include <mml/MMLNumericValidation.h>
 #include <mml/base/Matrix/MatrixPrintFormat.h>
 #include <mml/base/Vector/Vector.h>
 
@@ -93,7 +97,6 @@ namespace MML
 	{
 	private:
 		// Allocation safety limits
-		static constexpr int MAX_DIMENSION = 100000;
 		static constexpr size_t MAX_ELEMENTS = 100000000;  ///< ~800MB for doubles
 
 		int _rows;
@@ -109,15 +112,8 @@ namespace MML
 			if (rows < 0 || cols < 0)
 				throw MatrixDimensionError("Matrix - dimensions cannot be negative", rows, cols, -1, -1);
 			
-			if (rows > MAX_DIMENSION || cols > MAX_DIMENSION)
-				throw MatrixDimensionError("Matrix - dimensions exceed maximum limit", rows, cols, MAX_DIMENSION, MAX_DIMENSION);
-			
-			// Integer overflow protection
-			size_t numElements = static_cast<size_t>(rows) * static_cast<size_t>(cols);
-			if (cols > 0 && numElements / static_cast<size_t>(cols) != static_cast<size_t>(rows))
-				throw MatrixAllocationError("Matrix - size calculation overflow", rows, cols);
-
-			if (numElements > MAX_ELEMENTS)
+			// Check the product budget without multiplying potentially overflowing dimensions.
+			if (cols > 0 && static_cast<size_t>(rows) > MAX_ELEMENTS / static_cast<size_t>(cols))
 				throw MatrixAllocationError("Matrix - allocation exceeds MAX_ELEMENTS", rows, cols);
 		}
 
@@ -129,6 +125,10 @@ namespace MML
 	public:
 		typedef Type value_type;  ///< Element type alias for STL compatibility
 
+		/// Index representability, not a per-axis allocation budget.
+		static constexpr int MaxDimension() noexcept { return std::numeric_limits<int>::max(); }
+		static constexpr size_t MaxElementCount() noexcept { return MAX_ELEMENTS; }
+
 		///////////////////////          Constructors and destructor       //////////////////////
 		
 		/// @brief Default constructor - creates empty matrix
@@ -137,7 +137,8 @@ namespace MML
 		/// @brief Construct matrix of given dimensions
 		/// @param rows Number of rows (must be non-negative)
 		/// @param cols Number of columns (must be non-negative)
-		/// @throws MatrixDimensionError if dimensions are negative or exceed limits
+		/// @throws MatrixDimensionError if dimensions are negative
+		/// @throws MatrixAllocationError if the total element budget is exceeded
 		/// @details Elements initialized to zero for numeric types
 		explicit Matrix(int rows, int cols) : _rows(rows), _cols(cols)
 		{
@@ -177,14 +178,17 @@ namespace MML
 				_cols = 0;
 				return;
 			}
+			if (values.size() > static_cast<size_t>(MaxDimension()) ||
+				values[0].size() > static_cast<size_t>(MaxDimension()))
+				throw MatrixAllocationError("Matrix - dimensions exceed index range", -1, -1);
 			_rows = static_cast<int>(values.size());
 			_cols = static_cast<int>(values[0].size());
 			ValidateDimensions(_rows, _cols);
 			
 			_data.reserve(static_cast<size_t>(_rows) * _cols);
 			for (int i = 0; i < _rows; ++i) {
-				if (static_cast<int>(values[i].size()) != _cols)
-					throw MatrixDimensionError("Matrix - inconsistent row sizes", _rows, _cols, i, static_cast<int>(values[i].size()));
+				if (values[i].size() != static_cast<size_t>(_cols))
+					throw MatrixDimensionError("Matrix - inconsistent row sizes", _rows, _cols, i, -1);
 				for (int j = 0; j < _cols; ++j)
 					_data.push_back(values[i][j]);
 			}
@@ -286,8 +290,8 @@ namespace MML
 				throw MatrixDimensionError("Matrix submatrix - invalid start indices", m._rows, m._cols, ind_row, ind_col);
 			if (row_num <= 0 || col_num <= 0)
 				throw MatrixDimensionError("Matrix submatrix - dimensions must be positive", row_num, col_num, -1, -1);
-			if (ind_row + row_num > m._rows || ind_col + col_num > m._cols)
-				throw MatrixDimensionError("Matrix submatrix - out of bounds", m._rows, m._cols, ind_row + row_num, ind_col + col_num);
+			if (row_num > m._rows - ind_row || col_num > m._cols - ind_col)
+				throw MatrixDimensionError("Matrix submatrix - out of bounds", m._rows, m._cols, row_num, col_num);
 			
 			_rows = row_num;
 			_cols = col_num;
@@ -304,7 +308,16 @@ namespace MML
 		///////////////////////          Assignment operators              //////////////////////
 		
 		/// @brief Copy assignment
-		Matrix& operator=(const Matrix& m) = default;
+		Matrix& operator=(const Matrix& m)
+		{
+			if (this != &m) {
+				std::vector<Type> replacement(m._data);
+				_data.swap(replacement);
+				_rows = m._rows;
+				_cols = m._cols;
+			}
+			return *this;
+		}
 		
 		/// @brief Move assignment
 		Matrix& operator=(Matrix&& m) noexcept
@@ -325,14 +338,15 @@ namespace MML
 		/// @param rows New number of rows
 		/// @param cols New number of columns
 		/// @param preserveElements If true, existing elements are preserved (up to new dimensions)
-		/// @throws MatrixDimensionError if dimensions are invalid
-		void Resize(int rows, int cols, bool preserveElements = false)
+		/// @throws MatrixDimensionError if dimensions are negative
+		/// @throws MatrixAllocationError if the total element budget is exceeded
+		void resize(int rows, int cols, bool preserveElements = false)
 		{
 			if (rows == _rows && cols == _cols)
 				return;
 			
 			if (rows < 0 || cols < 0)
-				throw MatrixDimensionError("Matrix::Resize - dimensions cannot be negative", rows, cols, -1, -1);
+				throw MatrixDimensionError("Matrix::resize - dimensions cannot be negative", rows, cols, -1, -1);
 			
 			ValidateDimensions(rows, cols);
 			
@@ -354,18 +368,38 @@ namespace MML
 			_rows = rows;
 			_cols = cols;
 		}
+
+		/// @deprecated Use resize() (CONTRACT_POLICY §11: STL-shaped protocol is spelled as the STL spells it).
+		[[deprecated("use resize()")]]
+		void Resize(int rows, int cols, bool preserveElements = false) { resize(rows, cols, preserveElements); }
 		
+		/// @brief Set all elements to zero (in-place, keeps dimensions)
+		void SetZero() noexcept
+		{
+			std::fill(_data.begin(), _data.end(), Type{0});
+		}
+
+		/// @brief Set all elements to the same value (in-place, keeps dimensions)
+		void Fill(const Type& value)
+		{
+			std::fill(_data.begin(), _data.end(), value);
+		}
+
 		/// @brief Convert to identity matrix (in-place)
 		/// @throws MatrixDimensionError if matrix is not square
-		void MakeUnitMatrix()
+		void SetIdentity()
 		{
 			if (_rows != _cols)
-				throw MatrixDimensionError("Matrix::MakeUnitMatrix - must be square", _rows, _cols, -1, -1);
+				throw MatrixDimensionError("Matrix::SetIdentity - must be square", _rows, _cols, -1, -1);
 			
 			std::fill(_data.begin(), _data.end(), Type{0});
 			for (int i = 0; i < _rows; ++i)
 				_data[idx(i, i)] = Type{1};
 		}
+
+		/// @deprecated Use SetIdentity() (CONTRACT_POLICY §11 reset vocabulary).
+		[[deprecated("use SetIdentity()")]]
+		void MakeUnitMatrix() { SetIdentity(); }
 
 		///////////////////////          Static factory methods            //////////////////////
 		
@@ -378,7 +412,7 @@ namespace MML
 				throw MatrixDimensionError("Matrix::Identity - dimension must be positive", dim, dim, -1, -1);
 			
 			Matrix mat(dim, dim);
-			mat.MakeUnitMatrix();
+			mat.SetIdentity();
 			return mat;
 		}
 		
@@ -403,8 +437,11 @@ namespace MML
 		inline int rows() const noexcept { return _rows; }
 		/// @brief Get number of columns (preferred API)
 		inline int cols() const noexcept { return _cols; }
-		/// @brief Check if matrix is empty (zero dimensions)
-		inline bool isEmpty() const noexcept { return _rows == 0 || _cols == 0; }
+		/// @brief Check if matrix is empty (zero dimensions) - STL spelling
+		inline bool empty() const noexcept { return _rows == 0 || _cols == 0; }
+		/// @deprecated Use empty() (CONTRACT_POLICY §11: STL-shaped protocol).
+		[[deprecated("use empty()")]]
+		inline bool isEmpty() const noexcept { return empty(); }
 		
 		/// @brief Direct access to underlying data (for algorithms that need it)
 		Type* data() noexcept { return _data.data(); }
@@ -414,7 +451,10 @@ namespace MML
 		//////////////////         Accessors         /////////////////
 		
 		/// @brief Check if matrix is square.
-		inline bool isSquare() const noexcept { return _rows == _cols; }
+		inline bool IsSquare() const noexcept { return _rows == _cols; }
+		/// @deprecated Use IsSquare() (CONTRACT_POLICY §11: mathematical predicates are PascalCase).
+		[[deprecated("use IsSquare()")]]
+		inline bool isSquare() const noexcept { return IsSquare(); }
 		
 		/// @brief Returns string representation of matrix (compact format).
 		std::string to_string() const
@@ -466,22 +506,23 @@ namespace MML
 			return ret;
 		}
 		
-		/// @brief Extract diagonal as vector (for square matrices)
-		/// @return Vector containing diagonal elements
-		/// @throws MatrixDimensionError if matrix is not square
 		/// @brief Extract diagonal elements as vector (preferred API)
 		/// @return Vector containing diagonal elements
 		/// @throws MatrixDimensionError if matrix is not square
-		Vector<Type> diagonal() const
+		Vector<Type> getDiagonal() const
 		{
 			if (_rows != _cols)
-				throw MatrixDimensionError("diagonal - must be square", _rows, _cols, -1, -1);
+				throw MatrixDimensionError("Matrix::getDiagonal - must be square", _rows, _cols, -1, -1);
 			
 			Vector<Type> ret(_rows);
 			for (int i = 0; i < _rows; ++i)
 				ret[i] = (*this)(i, i);
 			return ret;
 		}
+
+		/// @deprecated Use getDiagonal() (CONTRACT_POLICY §11: accessors are getX(); same spelling on every matrix type).
+		[[deprecated("use getDiagonal()")]]
+		Vector<Type> diagonal() const { return getDiagonal(); }
 
 		///////////////////////          Matrix extraction                 //////////////////////
 		
@@ -603,8 +644,8 @@ namespace MML
 		/// @return MatrixViewNew providing strided access to block
 		MatrixViewNew<Type> block(int startRow, int startCol, int numRows, int numCols)
 		{
-			if (startRow < 0 || startCol < 0 || numRows <= 0 || numCols <= 0 ||
-			    startRow + numRows > _rows || startCol + numCols > _cols)
+			if (startRow < 0 || startRow >= _rows || startCol < 0 || startCol >= _cols ||
+			    numRows <= 0 || numCols <= 0 || numRows > _rows - startRow || numCols > _cols - startCol)
 				throw MatrixDimensionError("Matrix::block - invalid parameters", _rows, _cols, startRow, startCol);
 			return MatrixViewNew<Type>(&_data[idx(startRow, startCol)], numRows, numCols, _cols);
 		}
@@ -613,8 +654,8 @@ namespace MML
 		/// @warning The returned view is invalidated by Resize() or destruction of this matrix.
 		MatrixViewNew<const Type> block(int startRow, int startCol, int numRows, int numCols) const
 		{
-			if (startRow < 0 || startCol < 0 || numRows <= 0 || numCols <= 0 ||
-			    startRow + numRows > _rows || startCol + numCols > _cols)
+			if (startRow < 0 || startRow >= _rows || startCol < 0 || startCol >= _cols ||
+			    numRows <= 0 || numCols <= 0 || numRows > _rows - startRow || numCols > _cols - startCol)
 				throw MatrixDimensionError("Matrix::block - invalid parameters", _rows, _cols, startRow, startCol);
 			return MatrixViewNew<const Type>(&_data[idx(startRow, startCol)], numRows, numCols, _cols);
 		}
@@ -623,38 +664,111 @@ namespace MML
 		
 		/// @brief Check if matrix is identity matrix
 		/// @param eps Tolerance for floating-point comparison
-		/// @return true if |M(i,i)-1| < eps and |M(i,j)| < eps for i≠j
-		bool isIdentity(Real eps = Defaults::IsMatrixUnitTolerance) const
+		/// @return true if all entries are finite, |M(i,i)-1| <= eps and |M(i,j)| <= eps for i≠j
+		bool IsIdentity(Real eps = Precision::IsMatrixUnitTolerance) const
 		{
-			if (_rows != _cols) return false;
+			if (_rows != _cols || !std::isfinite(eps) || eps < 0) return false;
 			
 			for (int i = 0; i < _rows; ++i) {
 				for (int j = 0; j < _cols; ++j) {
-					if (i == j) {
-						if (Abs((*this)(i, j) - Type{1}) > eps) return false;
+					if (!IsFiniteValue((*this)(i, j))) return false;
+					if constexpr (std::is_integral_v<Type>) {
+						if (!(std::abs(static_cast<long double>((*this)(i, j)) - (i == j ? 1 : 0)) <= eps))
+							return false;
 					} else {
-						if (Abs((*this)(i, j)) > eps) return false;
+						if (!(Abs((*this)(i, j) - (i == j ? Type{1} : Type{0})) <= eps))
+							return false;
 					}
 				}
 			}
 			return true;
 		}
 
-		/// @brief Check if matrix is anti-symmetric (skew-symmetric) within tolerance
-		/// @param eps Maximum allowed difference |M(i,j) + M(j,i)|
-		/// @return true if M(i,j) ≈ -M(j,i) for all i,j
-		bool isAntiSymmetric(Real eps = Defaults::IsMatrixSymmetricTolerance) const
+		/// @brief Check if matrix is symmetric within tolerance (M(i,j) ≈ M(j,i); no conjugation)
+		/// @param eps Maximum allowed difference |M(i,j) - M(j,i)|
+		/// @return true if square and M(i,j) ≈ M(j,i) for all i,j
+		bool IsSymmetric(Real eps = Precision::IsMatrixSymmetricTolerance) const
 		{
-			if (_rows != _cols) return false;
+			if (_rows != _cols || !std::isfinite(eps) || eps < 0) return false;
 			
 			for (int i = 0; i < _rows; ++i) {
+				if (!IsFiniteValue((*this)(i, i))) return false;
 				for (int j = i + 1; j < _cols; ++j) {
-					if (IsMatrixTypeComplex()) {
-						if (Abs((*this)(i, j) + std::conj((*this)(j, i))) > eps)
+					if constexpr (std::is_integral_v<Type>) {
+						const auto a = (*this)(i, j), b = (*this)(j, i);
+						const auto difference = a >= b
+							? static_cast<unsigned long long>(a) - static_cast<unsigned long long>(b)
+							: static_cast<unsigned long long>(b) - static_cast<unsigned long long>(a);
+						if (!(static_cast<long double>(difference) <= eps))
 							return false;
 					} else {
-						if (Abs((*this)(i, j) + (*this)(j, i)) > eps)
+						if (!(Abs((*this)(i, j) - (*this)(j, i)) <= eps))
 							return false;
+					}
+				}
+			}
+			return true;
+		}
+
+		/// @brief Check antisymmetry: zero diagonal and M(i,j) ≈ -M(j,i), without conjugation.
+		/// @param eps Maximum allowed diagonal magnitude or off-diagonal |M(i,j) + M(j,i)|
+		bool IsAntiSymmetric(Real eps = Precision::IsMatrixSymmetricTolerance) const
+		{
+			if (_rows != _cols || !std::isfinite(eps) || eps < 0) return false;
+			
+			for (int i = 0; i < _rows; ++i) {
+				if constexpr (std::is_integral_v<Type>) {
+					if (!(std::abs(static_cast<long double>((*this)(i, i))) <= eps)) return false;
+				} else {
+					if (!(Abs((*this)(i, i)) <= eps)) return false;
+				}
+				for (int j = i + 1; j < _cols; ++j) {
+					if constexpr (std::is_integral_v<Type>) {
+						if (!(std::abs(static_cast<long double>((*this)(i, j)) + static_cast<long double>((*this)(j, i))) <= eps))
+							return false;
+					} else {
+						if (!(Abs((*this)(i, j) + (*this)(j, i)) <= eps))
+							return false;
+					}
+				}
+			}
+			return true;
+		}
+
+		/// @brief Check if matrix is Hermitian within tolerance: M(i,j) ≈ conj(M(j,i)) and real diagonal.
+		/// For real element types this is IsSymmetric().
+		bool IsHermitian(Real eps = Precision::IsMatrixSymmetricTolerance) const
+		{
+			if constexpr (!MMLComplex<Type>) return IsSymmetric(eps);
+			if (_rows != _cols || !std::isfinite(eps) || eps < 0) return false;
+			
+			for (int i = 0; i < _rows; ++i) {
+				if constexpr (MMLComplex<Type>) {
+					if (!IsFiniteValue((*this)(i, i)) || !(Abs((*this)(i, i).imag()) <= eps)) return false;
+				}
+				for (int j = i + 1; j < _cols; ++j) {
+					if constexpr (MMLComplex<Type>) {
+						if (!(Abs((*this)(i, j) - std::conj((*this)(j, i))) <= eps)) return false;
+					}
+				}
+			}
+			return true;
+		}
+
+		/// @brief Check if matrix is skew-Hermitian (anti-Hermitian) within tolerance: M(i,j) ≈ -conj(M(j,i)), imaginary diagonal.
+		/// For real element types this is IsAntiSymmetric().
+		bool IsSkewHermitian(Real eps = Precision::IsMatrixSymmetricTolerance) const
+		{
+			if constexpr (!MMLComplex<Type>) return IsAntiSymmetric(eps);
+			if (_rows != _cols || !std::isfinite(eps) || eps < 0) return false;
+			
+			for (int i = 0; i < _rows; ++i) {
+				if constexpr (MMLComplex<Type>) {
+					if (!IsFiniteValue((*this)(i, i)) || !(Abs((*this)(i, i).real()) <= eps)) return false;
+				}
+				for (int j = i + 1; j < _cols; ++j) {
+					if constexpr (MMLComplex<Type>) {
+						if (!(Abs((*this)(i, j) + std::conj((*this)(j, i))) <= eps)) return false;
 					}
 				}
 			}
@@ -664,13 +778,33 @@ namespace MML
 		/// @brief Check if matrix is a zero matrix (all elements are zero within tolerance)
 		/// @param eps Maximum allowed absolute value for an element to be considered zero
 		/// @return true if all elements have absolute value <= eps
-		bool isZero(Real eps = Defaults::IsMatrixZeroTolerance) const
+		bool IsZero(Real eps = Precision::IsMatrixZeroTolerance) const
 		{
-			for (const auto& elem : _data)
-				if (Abs(elem) > eps)
-					return false;
+			if (!std::isfinite(eps) || eps < 0) return false;
+			for (const auto& elem : _data) {
+				if constexpr (std::is_integral_v<Type>) {
+					if (!(std::abs(static_cast<long double>(elem)) <= eps)) return false;
+				} else {
+					if (!(Abs(elem) <= eps)) return false;
+				}
+			}
 			return true;
 		}
+
+		/// @deprecated Use IsIdentity() (CONTRACT_POLICY §11: mathematical predicates are PascalCase).
+		[[deprecated("use IsIdentity()")]]
+		bool isIdentity(Real eps = Precision::IsMatrixUnitTolerance) const { return IsIdentity(eps); }
+		/// @deprecated Use IsAntiSymmetric() (plain) or IsSkewHermitian() (conjugated). The 2.0 spelling applied
+		/// std::conj for complex element types, i.e. it tested skew-Hermitian; the alias keeps that meaning.
+		[[deprecated("use IsAntiSymmetric() or IsSkewHermitian()")]]
+		bool isAntiSymmetric(Real eps = Precision::IsMatrixSymmetricTolerance) const
+		{
+			if constexpr (MMLComplex<Type>) return IsSkewHermitian(eps);
+			else return IsAntiSymmetric(eps);
+		}
+		/// @deprecated Use IsZero().
+		[[deprecated("use IsZero()")]]
+		bool isZero(Real eps = Precision::IsMatrixZeroTolerance) const { return IsZero(eps); }
 
 		///////////////////////               Access operators             //////////////////////
 		
@@ -839,19 +973,29 @@ namespace MML
 		/// @brief Approximate equality with tolerance
 		/// @param b Matrix to compare with
 		/// @param eps Maximum allowed difference per element
-		bool IsEqualTo(const Matrix& b, Real eps = Defaults::MatrixIsEqualTolerance) const
+		bool IsEqualTo(const Matrix& b, Real eps = Precision::MatrixIsEqualTolerance) const
 		{
 			if (_rows != b._rows || _cols != b._cols)
 				return false;
+			if (!std::isfinite(eps) || eps < 0)
+				return false;
 			
-			for (size_t i = 0; i < _data.size(); ++i)
-				if (Abs(_data[i] - b._data[i]) > eps)
-					return false;
+			for (size_t i = 0; i < _data.size(); ++i) {
+				if constexpr (std::is_integral_v<Type>) {
+					const auto difference = _data[i] >= b._data[i]
+						? static_cast<unsigned long long>(_data[i]) - static_cast<unsigned long long>(b._data[i])
+						: static_cast<unsigned long long>(b._data[i]) - static_cast<unsigned long long>(_data[i]);
+					if (!(static_cast<long double>(difference) <= eps))
+						return false;
+				} else {
+					if (!(Abs(_data[i] - b._data[i]) <= eps)) return false;
+				}
+			}
 			return true;
 		}
 		
 		/// @brief Static version of IsEqualTo
-		static bool AreEqual(const Matrix& a, const Matrix& b, Real eps = Defaults::MatrixIsEqualTolerance)
+		static bool AreEqual(const Matrix& a, const Matrix& b, Real eps = Precision::MatrixIsEqualTolerance)
 		{
 			return a.IsEqualTo(b, eps);
 		}
@@ -946,12 +1090,18 @@ namespace MML
 		/// @brief In-place scalar multiplication
 		Matrix& operator*=(const Type& scalar)
 		{
+			const Type factor = scalar; // may refer to an element of this object
 			for (auto& elem : _data)
-				elem *= scalar;
+				elem *= factor;
 			return *this;
 		}
 		
 		/// @brief Scalar division: M / s
+		// Unchecked floating scalar division intentionally retains IEEE zero-division results.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable: 4723)
+#endif
 		[[nodiscard]] Matrix operator/(const Type& scalar) const
 		{
 			Matrix ret(_rows, _cols);
@@ -959,12 +1109,16 @@ namespace MML
 				ret._data[i] = _data[i] / scalar;
 			return ret;
 		}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 		
 		/// @brief In-place scalar division
 		Matrix& operator/=(const Type& scalar)
 		{
+			const Type factor = scalar; // may refer to an element of this object
 			for (auto& elem : _data)
-				elem /= scalar;
+				elem /= factor;
 			return *this;
 		}
 		
@@ -1012,10 +1166,10 @@ namespace MML
 		/// @brief Calculate matrix trace (sum of diagonal elements) - preferred API
 		/// @return tr(M) = Σ M(i,i)
 		/// @throws MatrixDimensionError if matrix is not square
-		Type trace() const
+		Type Trace() const
 		{
 			if (_rows != _cols)
-				throw MatrixDimensionError("Matrix::trace - must be square", _rows, _cols, -1, -1);
+				throw MatrixDimensionError("Matrix::Trace - must be square", _rows, _cols, -1, -1);
 			
 			Type sum{0};
 			for (int i = 0; i < _rows; ++i)
@@ -1023,92 +1177,10 @@ namespace MML
 			return sum;
 		}
 
-		/// @brief Invert matrix in-place using Gauss-Jordan elimination
-		/// @throws MatrixDimensionError if matrix is not square
-		/// @throws SingularMatrixError if matrix is singular
-		void Invert()
-		{
-			if (_rows != _cols)
-				throw MatrixDimensionError("Matrix::Invert - must be square", _rows, _cols, -1, -1);
-			
-			// Gauss-Jordan elimination with pivoting
-			int n = _rows;
-			Matrix& a = *this;
-			std::vector<int> indxc(n), indxr(n), ipiv(n, 0);
+		/// @deprecated Use Trace() (CONTRACT_POLICY §11: mathematical operations are PascalCase).
+		[[deprecated("use Trace()")]]
+		Type trace() const { return Trace(); }
 
-			// Compute infinity norm for norm-scaled singularity threshold
-			Real norm_a = 0.0;
-			for (int ii = 0; ii < n; ii++)
-				for (int jj = 0; jj < n; jj++) {
-					Real abs_val = Abs(a(ii, jj));
-					if (abs_val > norm_a) norm_a = abs_val;
-				}
-			Real singularity_threshold = std::numeric_limits<Real>::epsilon() * norm_a * n;
-
-			for (int i = 0; i < n; ++i) {
-				Real big{0};
-				int irow = 0, icol = 0;
-				
-				// Find pivot
-				for (int j = 0; j < n; ++j) {
-					if (ipiv[j] != 1) {
-						for (int k = 0; k < n; ++k) {
-							if (ipiv[k] == 0) {
-								if (Abs(a(j, k)) >= big) {
-									big = Abs(a(j, k));
-									irow = j;
-									icol = k;
-								}
-							}
-						}
-					}
-				}
-				++ipiv[icol];
-				
-				// Swap rows if needed
-				if (irow != icol) {
-					for (int l = 0; l < n; ++l)
-						std::swap(a(irow, l), a(icol, l));
-				}
-				
-				indxr[i] = irow;
-				indxc[i] = icol;
-				
-				if (Abs(a(icol, icol)) < singularity_threshold)
-					throw SingularMatrixError("Matrix::Invert - Singular Matrix", Abs(a(icol, icol)));
-				
-				Type pivinv = Type{1} / a(icol, icol);
-				a(icol, icol) = Type{1};
-				for (int l = 0; l < n; ++l)
-					a(icol, l) *= pivinv;
-				
-				for (int ll = 0; ll < n; ++ll) {
-					if (ll != icol) {
-						Type dum = a(ll, icol);
-						a(ll, icol) = Type{0};
-						for (int l = 0; l < n; ++l)
-							a(ll, l) -= a(icol, l) * dum;
-					}
-				}
-			}
-			
-			// Unscramble columns
-			for (int l = n - 1; l >= 0; --l) {
-				if (indxr[l] != indxc[l]) {
-					for (int k = 0; k < n; ++k)
-						std::swap(a(k, indxr[l]), a(k, indxc[l]));
-				}
-			}
-		}
-		
-		/// @brief Get inverse matrix (returns copy) - preferred API
-		/// @throws SingularMatrixError if matrix is singular
-		[[nodiscard]] Matrix inverse() const
-		{
-			Matrix ret(*this);
-			ret.Invert();
-			return ret;
-		}
 
 		/// @brief Transpose matrix in-place (only for square matrices)
 		/// @throws MatrixDimensionError if matrix is not square
@@ -1124,7 +1196,7 @@ namespace MML
 		
 		/// @brief Get transpose matrix (returns copy, works for any dimensions) - preferred API
 		/// @return Mᵀ where Mᵀ(i,j) = M(j,i)
-		[[nodiscard]] Matrix transpose() const
+		[[nodiscard]] Matrix Transposed() const
 		{
 			Matrix ret(_cols, _rows);
 			for (int i = 0; i < _rows; ++i)
@@ -1133,6 +1205,11 @@ namespace MML
 			return ret;
 		}
 
+		/// @deprecated Use Transposed() (CONTRACT_POLICY §11: Transpose() mutates, Transposed() returns a copy;
+		/// pairs differing only in case are banned).
+		[[deprecated("use Transposed()")]]
+		[[nodiscard]] Matrix transpose() const { return Transposed(); }
+
 		///////////////////////                    I/O                    //////////////////////
 		
 		/// @brief Print matrix to stream with formatting options
@@ -1140,32 +1217,7 @@ namespace MML
 		/// @param fmt Format options (width, precision, brackets, etc.)
 		void Print(std::ostream& stream, const MatrixPrintFormat& fmt = MatrixPrintFormat::Default()) const
 		{
-			if (isEmpty()) {
-				if (fmt.showHeader)
-					stream << "Rows: " << _rows << " Cols: " << _cols << " - Empty matrix" << std::endl;
-				return;
-			}
-
-			if (fmt.showHeader)
-				stream << "Rows: " << _rows << " Cols: " << _cols << std::endl;
-
-			std::ios_base::fmtflags oldFlags = stream.flags();
-			if (fmt.scientific)
-				stream << std::scientific;
-			else if (fmt.fixed)
-				stream << std::fixed;
-
-			for (int i = 0; i < _rows; ++i) {
-				if (fmt.showBrackets) stream << "[ ";
-				for (int j = 0; j < _cols; ++j) {
-					stream << std::setw(fmt.width) << std::setprecision(fmt.precision) << (*this)(i, j);
-					if (j < _cols - 1) stream << fmt.delimiter;
-				}
-				if (fmt.showBrackets) stream << " ]";
-				if (i < _rows - 1) stream << std::endl;
-			}
-			
-			stream.flags(oldFlags);
+			PrintFormatting::Matrix(stream, rows(), cols(), [&](int i, int j) { return (*this)(i, j); }, fmt, "");
 		}
 		
 		/// @brief Print with specified width and precision
@@ -1181,19 +1233,12 @@ namespace MML
 		/// @brief Print with zero threshold (values below threshold printed as 0)
 		void Print(std::ostream& stream, int width, int precision, Real threshold) const
 		{
-			// Create a temporary copy with thresholded values
-			Matrix<Type> temp(*this);
-			if constexpr (is_MML_simple_numeric<Type>) {
-				for (int i = 0; i < _rows; ++i) {
-					for (int j = 0; j < _cols; ++j) {
-						if (std::abs(static_cast<Real>(temp(i, j))) < threshold) {
-							temp(i, j) = Type{0};
-						}
-					}
-				}
-			}
-			// Use the standard Print function for consistent formatting
-			temp.Print(stream, width, precision);
+			MatrixPrintFormat fmt = MatrixPrintFormat::Default();
+			fmt.width = width;
+			fmt.precision = precision;
+			fmt.fixed = false;
+			fmt.zeroThreshold = threshold;
+			Print(stream, fmt);
 		}
 		
 		/// @brief Stream output operator

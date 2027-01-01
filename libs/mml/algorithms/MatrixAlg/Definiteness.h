@@ -27,12 +27,21 @@ namespace MML::MatrixAlg
 		template<MMLReal Magnitude>
 		Definiteness ClassifyEigenvalueSigns(const Vector<Magnitude>& eigenvalues, Magnitude tolerance)
 		{
+			// Relative to the largest eigenvalue: the class does not depend on the units
+			Magnitude largest{};
+			for (int index = 0; index < eigenvalues.size(); ++index)
+				largest = std::max(largest, std::abs(eigenvalues[index]));
+			tolerance *= largest;
 			int numPositive = 0;
 			int numNegative = 0;
 			int numZero = 0;
 
 			for (int index = 0; index < eigenvalues.size(); ++index)
 			{
+				// A nonfinite eigenvalue satisfies neither sign test and would silently count as
+				// zero; it carries no definiteness information, so refuse to classify.
+				if (!std::isfinite(eigenvalues[index]))
+					throw MatrixNumericalError("ClassifyDefiniteness - eigensolver returned a nonfinite eigenvalue");
 				if (eigenvalues[index] > tolerance)
 					++numPositive;
 				else if (eigenvalues[index] < -tolerance)
@@ -62,7 +71,7 @@ namespace MML::MatrixAlg
 	{
 		if (A.rows() == 0)
 			throw MatrixDimensionError("ClassifyDefiniteness - matrix must be non-empty", 0, 0, -1, -1);
-		if (!std::isfinite(tol) || tol < REAL(0.0))
+		if (!std::isfinite(tol) || tol < static_cast<MML::Real>(0.0))
 			throw DomainError("ClassifyDefiniteness tolerance must be finite and nonnegative");
 
 		auto result = SymmMatEigenSolverJacobi::Solve(A, tol);
@@ -87,15 +96,15 @@ namespace MML::MatrixAlg
 
 		if constexpr (MMLComplex<Scalar>)
 		{
-			if (!IsHermitian(A, MatrixComparisonTolerance<Magnitude>{tol, tol}))
+			if (!IsHermitian(A, MatrixComparisonTolerance<Magnitude>{{}, tol}))
 				throw MatrixDimensionError("ClassifyDefiniteness - matrix must be Hermitian", n, A.cols(), -1, -1);
 			Matrix<Complex> hermitian(n, n);
 			for (int row = 0; row < n; ++row)
 			{
-				hermitian(row, row) = Complex{A(row, row).real(), REAL(0.0)};
+				hermitian(row, row) = Complex{A(row, row).real(), static_cast<MML::Real>(0.0)};
 				for (int col = row + 1; col < n; ++col)
 				{
-					const Complex value = REAL(0.5) * (A(row, col) + std::conj(A(col, row)));
+					const Complex value = detail::HermitizeEntries(A(row, col), std::conj(A(col, row)));
 					hermitian(row, col) = value;
 					hermitian(col, row) = std::conj(value);
 				}
@@ -107,12 +116,12 @@ namespace MML::MatrixAlg
 		}
 		else
 		{
-			if (!IsSymmetric(A, MatrixComparisonTolerance<Magnitude>{tol, tol}))
+			if (!IsSymmetric(A, MatrixComparisonTolerance<Magnitude>{{}, tol}))
 				throw MatrixDimensionError("ClassifyDefiniteness - matrix must be symmetric", n, A.cols(), -1, -1);
 			MatrixSym<Real> symmetric(n);
 			for (int row = 0; row < n; ++row)
 				for (int col = row; col < n; ++col)
-					symmetric(row, col) = REAL(0.5) * (A(row, col) + A(col, row));
+					symmetric(row, col) = detail::SymmetrizeEntries(A(row, col), A(col, row));
 			return ClassifyDefiniteness(symmetric, tol);
 		}
 	}

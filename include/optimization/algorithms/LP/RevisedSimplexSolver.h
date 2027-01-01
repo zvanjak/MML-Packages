@@ -12,7 +12,7 @@
 #if !defined MML_LP_REVISED_SIMPLEX_SOLVER_H
 #define MML_LP_REVISED_SIMPLEX_SOLVER_H
 
-#include <mml/algorithms/Optimization/LP/LinearProgram.h>
+#include <mml_ext/algorithms/Optimization/LP/LinearProgram.h>
 
 #include <algorithm>
 #include <cmath>
@@ -62,7 +62,7 @@ public:
     int Iterations() const;
     
     /// @brief Solve a linear program using revised simplex method
-    LPResult Solve(const LinearProgram& lp);
+    LinearProgrammingResult Solve(const LinearProgram& lp);
     
 private:
     //---------------------------------------------------------------------------------
@@ -135,7 +135,7 @@ private:
     bool PivotOutArtificials();
     
     /// @brief Extract solution from current basis
-    void ExtractSolution(const LinearProgram& lp, LPResult& result) const;
+    void ExtractSolution(const LinearProgram& lp, LinearProgrammingResult& result) const;
     
 public:
     //---------------------------------------------------------------------------------

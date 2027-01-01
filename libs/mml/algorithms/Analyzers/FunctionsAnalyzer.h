@@ -13,6 +13,9 @@
 #define MML_FUNCTION_ANALYZER_H
 
 #include <mml/MMLBase.h>
+#include <algorithm>
+#include <stdexcept>
+#include <vector>
 
 #include <mml/interfaces/IFunction.h>
 
@@ -24,17 +27,6 @@
 
 #include <mml/algorithms/RootFinding.h>
 #include <mml/algorithms/Statistics.h>
-
-// Undefine Windows.h macros that conflict with our enum values
-#ifdef _WIN32
-#ifdef INFINITE
-#undef INFINITE
-#endif
-#ifdef DOMAIN
-#undef DOMAIN
-#endif
-#endif
-
 
 namespace MML {
 	/////////////////////////////////////////////////////////////////////////////////////
@@ -56,14 +48,14 @@ namespace MML {
 	/// @param overflowThreshold Values larger than this are considered overflow
 	/// @return SafeEvalResult with validation information
 	inline SafeEvalResult SafeEvaluate(const IRealFunction& f, Real x, 
-	                                   Real overflowThreshold = 1e300) {
+	                                   Real overflowThreshold = Precision::OverflowDetectionThreshold) {
 		SafeEvalResult result;
 		result.value = f(x);
 		result.isNaN = std::isnan(result.value);
 		result.isOverflow = std::isinf(result.value) || 
 		                    (!result.isNaN && std::abs(result.value) > overflowThreshold);
 		result.isUnderflow = !result.isNaN && !result.isOverflow && 
-		                     std::abs(result.value) < std::numeric_limits<Real>::min() &&
+		                     std::abs(result.value) < std::numeric_limits<Real>::min() &&   // underflow detection
 		                     result.value != 0.0;
 		result.isValid = !result.isNaN && !result.isOverflow;
 		return result;
@@ -72,26 +64,13 @@ namespace MML {
 	/// @brief Safely compute the difference between two values with overflow protection
 	/// @param a First value
 	/// @param b Second value
-	/// @return The difference, or infinity if overflow would occur
+	/// @return Absolute difference; infinity on overflow/infinite input, NaN on NaN input
 	inline Real SafeDifference(Real a, Real b) {
-		// Check for potential overflow in subtraction
+		if (std::isnan(a) || std::isnan(b))
+			return std::numeric_limits<Real>::quiet_NaN();
 		if (std::isinf(a) || std::isinf(b))
 			return std::numeric_limits<Real>::infinity();
-		
-		// If both have same sign and are huge, subtraction is safe
-		// If opposite signs and huge, addition overflow is possible
-		if (std::abs(a) > 1e150 && std::abs(b) > 1e150) {
-			if ((a > 0) != (b > 0)) {
-				// Opposite signs - overflow in subtraction
-				return std::numeric_limits<Real>::infinity();
-			}
-		}
-		
-		Real diff = a - b;
-		if (std::isinf(diff) || std::isnan(diff))
-			return std::numeric_limits<Real>::infinity();
-		
-		return std::abs(diff);
+		return std::abs(a - b);
 	}
 
 	// Critical point classification
@@ -108,13 +87,18 @@ namespace MML {
 	};
 
 	// Discontinuity classification
+	// Protect only the deprecated spelling; restore the caller's macro immediately.
+#pragma push_macro("INFINITE")
+#undef INFINITE
 	enum class DiscontinuityType {
 		JUMP,		 // Left and right limits exist but differ (e.g., step function)
 		REMOVABLE,	 // Limits exist and agree, but f(x) is different or undefined
-		INFINITE,	 // At least one limit is infinite (e.g., 1/x at x=0)
+		Infinite,	 // At least one limit is infinite (e.g., 1/x at x=0)
+		INFINITE [[deprecated("use DiscontinuityType::Infinite")]] = Infinite,
 		OSCILLATORY, // Limit does not exist due to oscillation (e.g., sin(1/x) at x=0)
 		UNKNOWN		 // Unable to classify
 	};
+#pragma pop_macro("INFINITE")
 
 	struct DiscontinuityPoint {
 		Real x;
@@ -134,36 +118,126 @@ namespace MML {
 		Real x;                    ///< The point analyzed
 		Real value;                ///< f(x), may be NaN if undefined
 		bool isDefined;            ///< Whether f(x) is defined (not NaN/Inf)
-		bool isContinuous;         ///< Whether f is continuous at x
-		bool isDerivativeDefined;  ///< Whether f'(x) exists
-		bool isInflectionPoint;    ///< Whether x is an inflection point
+		bool isContinuous;         ///< Whether the local continuity probes passed (not a proof)
+		bool isDerivativeDefined;  ///< Whether the numerical one-sided derivatives agree
+		bool isInflectionPoint;    ///< Whether the numerical inflection-point test passed
 		Real derivative;           ///< f'(x), may be NaN if undefined
 		Real secondDerivative;     ///< f''(x), may be NaN if undefined
+		Real tolerance = Precision::LooseTolerance;
 	};
 
 	/// Result of analyzing a function over an interval
 	struct IntervalAnalysisResult {
 		Real x1, x2;                          ///< Interval bounds
 		int numPoints;                        ///< Number of sample points
-		bool isDefinedEverywhere;             ///< Whether f is defined throughout
-		bool isContinuousEverywhere;          ///< Whether f is continuous throughout
-		bool isMonotonic;                     ///< Whether f is monotonic on interval
-		Real minValue;                        ///< Minimum value found
-		Real maxValue;                        ///< Maximum value found
+		bool isDefinedEverywhere;             ///< Whether all sampled values are finite
+		bool isContinuousEverywhere;          ///< Whether local probes passed at all sampled points
+		bool isMonotonic;                     ///< Whether the monotonicity test passed on the grid
+		Real minValue;                        ///< Minimum finite sampled value (not a global minimum)
+		Real maxValue;                        ///< Maximum finite sampled value (not a global maximum)
 		std::vector<Real> undefinedPoints;    ///< Points where f is undefined
-		std::vector<Real> discontinuityPoints;///< Points where f is discontinuous
+		std::vector<Real> discontinuityPoints;///< Sample locations failing the continuity probes
+		Real tolerance = Precision::LooseTolerance;
 	};
 
+	struct ContinuityAnalysisResult {
+		Real x1, x2;
+		int numSubintervals;
+		Real tolerance;
+		std::vector<DiscontinuityPoint> candidates;
+	};
+
+	/// @brief Sampling-based exploration aid for real functions.
+	///
+	/// **Every predicate and search in this class is a heuristic**, not a proof: the function is
+	/// evaluated on a fixed grid (`numPoints`) and probed with finite-difference derivatives and
+	/// absolute thresholds (`eps`). `IsMonotonicOnSamples`/`AppearsContinuous` returning `true` means "no
+	/// counter-evidence was found at the sample points"; features narrower than the grid spacing are
+	/// missed, and steep-but-continuous functions can be reported as discontinuous. Use it to get a
+	/// first picture of an unfamiliar function, not as a correctness check inside an algorithm.
 	class RealFunctionAnalyzer {
 		const IRealFunction& _f;
-		std::string _funcName;
+
+		static void ValidateProbe(Real x, Real eps) {
+			if (!std::isfinite(x) || !std::isfinite(eps) || eps <= 0)
+				throw std::invalid_argument("Function analysis requires a finite point and positive finite tolerance");
+		}
+
+		static void ValidateSampling(Real x1, Real x2, int numPoints, Real eps = Precision::LooseTolerance) {
+			ValidateProbe(x1, eps);
+			if (!std::isfinite(x2) || x2 < x1 || numPoints <= 0)
+				throw std::invalid_argument("Function analysis requires finite ordered bounds and a positive sampling count");
+		}
+
+		static Real SamplePoint(Real x1, Real x2, std::size_t index, int subdivisions) {
+			if (index == 0)
+				return x1;
+			if (index == static_cast<std::size_t>(subdivisions))
+				return x2;
+			const Real step = (x2 - x1) / static_cast<Real>(subdivisions);
+			if (std::isfinite(step))
+				return x1 + static_cast<Real>(index) * step;
+			const Real weight = static_cast<Real>(index) / static_cast<Real>(subdivisions);
+			return (Real(1) - weight) * x1 + weight * x2;
+		}
+
+		static bool UpdateSampleDirection(Real previous, Real current, int& direction) {
+			const int nextDirection = (current > previous) - (current < previous);
+			if (nextDirection == 0)
+				return true;
+			if (direction != 0 && direction != nextDirection)
+				return false;
+			direction = nextDirection;
+			return true;
+		}
+
+		Real ComputeOneSidedLimit(Real x, Real eps, int maxSteps, bool fromLeft) const {
+			ValidateProbe(x, eps);
+			Real h = eps * Real(100);
+			if (!std::isfinite(h) || maxSteps <= 0)
+				throw std::invalid_argument("Limit estimation requires a finite initial step and a positive iteration budget");
+			Real previous = std::numeric_limits<Real>::quiet_NaN();
+			int stableCount = 0;
+			int divergenceCount = 0;
+
+			for (int i = 0; i < maxSteps; ++i) {
+				const Real testPoint = fromLeft ? x - h : x + h;
+				if (!std::isfinite(testPoint) || testPoint == x)
+					break;
+				const Real value = _f(testPoint);
+				if (std::isnan(value))
+					return value;
+
+				if (std::isfinite(value) && std::isfinite(previous)) {
+					const Real difference = SafeDifference(value, previous);
+					if (difference / std::max(Real(1), std::abs(value)) < eps) {
+						if (++stableCount >= 3)
+							return value;
+					} else {
+						stableCount = 0;
+					}
+				} else {
+					stableCount = 0;
+				}
+
+				// A large constant is not a pole: require same-sign growth (or repeated infinity).
+				if (!std::isnan(previous) && std::signbit(value) == std::signbit(previous) &&
+				    std::abs(value) > Precision::InfiniteLimitThreshold &&
+				    (std::abs(value) > std::abs(previous) || (std::isinf(value) && std::isinf(previous)))) {
+					if (++divergenceCount >= 3)
+						return std::copysign(std::numeric_limits<Real>::infinity(), value);
+				} else {
+					divergenceCount = 0;
+				}
+				previous = value;
+				h /= Real(2);
+			}
+			return std::isfinite(previous) ? previous : std::numeric_limits<Real>::quiet_NaN();
+		}
 
 	public:
-		RealFunctionAnalyzer(const IRealFunction& f)
+		explicit RealFunctionAnalyzer(const IRealFunction& f)
 			: _f(f) {}
-		RealFunctionAnalyzer(const IRealFunction& f, std::string inName)
-			: _f(f)
-			, _funcName(inName) {}
 
 		/////////////////////////////////////////////////////////////////////////////////////
 		///                      STRUCTURED ANALYSIS METHODS                              ///
@@ -178,156 +252,141 @@ namespace MML {
 
 		/// Analyze function at a single point, returning structured results
 		/// Complexity: O(1) — constant number of f-evals plus ~16 f-evals for derivatives.
-		PointAnalysisResult AnalyzePoint(Real x, Real eps = 1e-6) const {
+		PointAnalysisResult AnalyzePoint(Real x, Real eps = Precision::LooseTolerance) const {
+			ValidateProbe(x, eps);
 			PointAnalysisResult result;
+			result.tolerance = eps;
 			result.x = x;
-			result.isDefined = isDefinedAtPoint(x);
+			result.isDefined = IsDefinedAtPoint(x);
 			result.value = result.isDefined ? _f(x) : std::numeric_limits<Real>::quiet_NaN();
-			result.isContinuous = result.isDefined && isContinuousAtPoint(x, eps);
-			result.isDerivativeDefined = result.isDefined && isDerivativeDefinedAtPoint(x, eps);
-			result.isInflectionPoint = result.isDefined && isInflectionPoint(x, eps);
+			result.isContinuous = result.isDefined && IsContinuousAtPoint(x, eps);
+			result.isDerivativeDefined = result.isDefined && IsDerivativeDefinedAtPoint(x, eps);
+			result.isInflectionPoint = result.isDefined && IsInflectionPoint(x, eps);
 			result.derivative = result.isDerivativeDefined ? Derivation::NDer4(_f, x) : std::numeric_limits<Real>::quiet_NaN();
 			result.secondDerivative = result.isDerivativeDefined ? Derivation::NSecDer4(_f, x) : std::numeric_limits<Real>::quiet_NaN();
 			return result;
 		}
 
-		/// Analyze function over an interval, returning structured results
+		/// Analyze numPoints samples on [x1, x2), returning structured results.
 		/// Complexity: O(numPoints) — samples the interval at numPoints positions,
 		///            performing continuity and domain checks at each point.
-		IntervalAnalysisResult AnalyzeInterval(Real x1, Real x2, int numPoints, Real eps = 1e-6) const {
+		IntervalAnalysisResult AnalyzeInterval(Real x1, Real x2, int numPoints, Real eps = Precision::LooseTolerance) const {
+			ValidateSampling(x1, x2, numPoints, eps);
 			IntervalAnalysisResult result;
+			result.tolerance = eps;
 			result.x1 = x1;
 			result.x2 = x2;
 			result.numPoints = numPoints;
 			result.isDefinedEverywhere = true;
 			result.isContinuousEverywhere = true;
+			result.isMonotonic = true;
 			result.minValue = std::numeric_limits<Real>::max();
 			result.maxValue = std::numeric_limits<Real>::lowest();
+			bool foundFinite = false;
+			Real previous = std::numeric_limits<Real>::quiet_NaN();
+			int direction = 0;
 
 			for (int i = 0; i < numPoints; i++) {
-				Real x = x1 + i * (x2 - x1) / numPoints;
-				if (!isDefinedAtPoint(x)) {
+				Real x = SamplePoint(x1, x2, i, numPoints);
+				const Real value = _f(x);
+				if (!std::isfinite(value)) {
 					result.isDefinedEverywhere = false;
+					result.isContinuousEverywhere = false;
+					result.isMonotonic = false;
 					result.undefinedPoints.push_back(x);
+					result.discontinuityPoints.push_back(x);
 				} else {
-					Real val = _f(x);
-					result.minValue = std::min(result.minValue, val);
-					result.maxValue = std::max(result.maxValue, val);
-					if (!isContinuousAtPoint(x, eps)) {
+					foundFinite = true;
+					result.minValue = std::min(result.minValue, value);
+					result.maxValue = std::max(result.maxValue, value);
+					if (std::isfinite(previous) && !UpdateSampleDirection(previous, value, direction))
+						result.isMonotonic = false;
+					if (!IsContinuousAtPoint(x, eps)) {
 						result.isContinuousEverywhere = false;
 						result.discontinuityPoints.push_back(x);
 					}
 				}
+				previous = value;
 			}
 
-			result.isMonotonic = isMonotonic(x1, x2, numPoints);
+			if (!foundFinite)
+				result.minValue = result.maxValue = std::numeric_limits<Real>::quiet_NaN();
 			return result;
 		}
 
-		/// Analyze function at multiple points, returning detailed per-point results
-		std::vector<PointAnalysisResult> AnalyzePoints(Real x1, Real x2, int numPoints, Real eps = 1e-6) const {
+		/// Analyze numPoints samples on [x1, x2), returning detailed per-point results.
+		std::vector<PointAnalysisResult> AnalyzePoints(Real x1, Real x2, int numPoints, Real eps = Precision::LooseTolerance) const {
+			ValidateSampling(x1, x2, numPoints, eps);
 			std::vector<PointAnalysisResult> results;
 			results.reserve(numPoints);
 			for (int i = 0; i < numPoints; i++) {
-				Real x = x1 + i * (x2 - x1) / numPoints;
+				Real x = SamplePoint(x1, x2, i, numPoints);
 				results.push_back(AnalyzePoint(x, eps));
 			}
 			return results;
 		}
 
-		/////////////////////////////////////////////////////////////////////////////////////
-		///                           PRINT METHODS                                       ///
-		/////////////////////////////////////////////////////////////////////////////////////
-
-		void PrintPointAnalysis(Real x, Real eps = 1e-6, std::ostream& os = std::cout) const {
-			PointAnalysisResult r = AnalyzePoint(x, eps);
-			os << "Function analysis at point: " << r.x << ":" << std::endl;
-			os << "  Defined at point:      " << (r.isDefined ? "yes" : "no") << std::endl;
-			os << "  Continuous at point:   " << (r.isContinuous ? "yes" : "no") << std::endl;
-			os << "  Derivative defined:    " << (r.isDerivativeDefined ? "yes" : "no") << std::endl;
-			os << "  Is inflection point:   " << (r.isInflectionPoint ? "yes" : "no") << std::endl;
-		}
-
-		void PrintIntervalAnalysis(Real x1, Real x2, int numPoints, Real eps = 1e-6, std::ostream& os = std::cout) const {
-			IntervalAnalysisResult r = AnalyzeInterval(x1, x2, numPoints, eps);
-
-			if (_funcName != "")
-				os << std::fixed << "f(x) = " << _funcName << " - Function analysis in interval [" << r.x1 << ", " << r.x2 << "] with "
-						  << r.numPoints << " points:" << std::endl;
-			else
-				os << std::fixed << "Function analysis in interval [" << r.x1 << ", " << r.x2 << "] with " << r.numPoints
-						  << " points:" << std::endl;
-
-			os << "  Defined    : " << (r.isDefinedEverywhere ? "yes" : "no");
-			if (!r.undefinedPoints.empty()) {
-				os << "  Not defined at points: ";
-				for (size_t i = 0; i < r.undefinedPoints.size(); i++)
-					os << r.undefinedPoints[i] << " ";
-				os << std::endl;
-			} else
-				os << std::endl;
-			os << "  Continuous : " << (r.isContinuousEverywhere ? "yes" : "no");
-			if (!r.discontinuityPoints.empty()) {
-				os << "  Not continuous at points: ";
-				for (size_t i = 0; i < r.discontinuityPoints.size(); i++)
-					os << r.discontinuityPoints[i] << " ";
-				os << std::endl;
-			} else
-				os << std::endl;
-			os << "  Monotonic  : " << (r.isMonotonic ? "yes" : "no") << std::endl;
-			os << "  Min        : " << r.minValue << std::endl;
-			os << "  Max        : " << r.maxValue << std::endl;
-		}
-
-		void PrintDetailedIntervalAnalysis(Real x1, Real x2, int numPoints, Real eps = 1e-6, std::ostream& os = std::cout) const {
-			std::vector<PointAnalysisResult> results = AnalyzePoints(x1, x2, numPoints, eps);
-
-			os << std::fixed << "Function analysis in interval [" << x1 << ", " << x2 << "] with " << numPoints
-					  << " points:" << std::endl;
-			os << " Point " << "           Value     " << "         First.der.     " << "     Sec.der.     " << "Defined "
-					  << " Continuous " << " Deriv.Def. " << " Inflection " << std::endl;
-			for (const auto& r : results) {
-				os << std::setw(6) << r.x << " :  ";
-				os << std::setw(16) << r.value << " :  ";
-				os << std::setw(16) << r.derivative << " :  ";
-				os << std::setw(16) << r.secondDerivative << " :  ";
-				os << (r.isDefined ? "   yes   " : "    no   ");
-				os << (r.isContinuous ? "   yes   " : "    no   ");
-				os << (r.isDerivativeDefined ? "   yes   " : "    no   ");
-				os << (r.isInflectionPoint ? "     yes   " : "      no   ") << std::endl;
-			}
-		}
-
+		/// Roots found on a grid of 1000 subintervals: every sign change, and the smallest |f(x)| of each run
+		/// of samples with |f(x)| < eps that has no sign change (a root of even order, or one at the boundary).
 		std::vector<Real> GetRoots(Real x1, Real x2, Real eps) {
+			ValidateSampling(x1, x2, 1000, eps);
 			std::vector<Real> roots;
-			Real step = (x2 - x1) / 1000;
+			const auto add = [&](Real root) {
+				if (roots.empty() || std::abs(root - roots.back()) > eps)
+					roots.push_back(root);
+			};
 
-			// Check if x1 is a root (within tolerance)
-			Real val_x1 = _f(x1);
-			if (std::abs(val_x1) < eps)
-				roots.push_back(x1);
-
-			Real prev = val_x1;
-			for (int i = 1; i <= 1000; i++) {
-				Real x_curr = x1 + i * step;
-				Real curr = _f(x_curr);
-
-				// Check if current point is a root
-				if (std::abs(curr) < eps && (roots.empty() || std::abs(x_curr - roots.back()) > eps)) {
-					roots.push_back(x_curr);
+			bool inRun = false, runHasRoot = false;
+			Real runX = x1, runValue = 0;
+			Real previousX = x1, previous = std::numeric_limits<Real>::quiet_NaN();
+			for (int i = 0; i <= 1000; i++) {
+				const Real x = SamplePoint(x1, x2, i, 1000);
+				const Real value = _f(x);
+				const bool signChange = std::isfinite(previous) && std::isfinite(value) && previous != 0 && value != 0 &&
+				                        std::signbit(previous) != std::signbit(value);
+				if (signChange) {
+					// eps follows the scale of the function and can be far below the distance of neighbouring x values.
+					// Then the bisection stops at that distance, and needs one step for each binary digit.
+					RootFinding::RootFindingConfig config;
+					config.tolerance = eps;
+					config.x_tolerance = std::max(eps, Precision::FewRoundingErrors * std::max(std::abs(previousX), std::abs(x)));
+					config.max_iterations = std::max<int>(Defaults::BisectionMaxSteps, 2 * std::numeric_limits<Real>::digits);
+					const auto refined = RootFinding::FindRootBisectionDetailed(_f, previousX, x, config);
+					if (!refined.converged)
+						throw RootFindingError(refined.error_message);
+					// A sample can be nearer to the root than the bisection, which stops at the width eps
+					Real root = refined.root;
+					Real residual = std::abs(_f(root));
+					if (std::abs(previous) < residual) {
+						root = previousX;
+						residual = std::abs(previous);
+					}
+					add(std::abs(value) < residual ? x : root);
+					runHasRoot = true;
 				}
-				// Check for sign change (bracket around root)
-				else if (prev * curr < 0) {
-					Real root = RootFinding::FindRootBisection(_f, x1 + (i - 1) * step, x_curr, eps);
-					// Avoid duplicate roots
-					if (roots.empty() || std::abs(root - roots.back()) > eps)
-						roots.push_back(root);
+				if (std::abs(value) < eps) {
+					if (!inRun) {
+						inRun = true;
+						runHasRoot = signChange;
+						runX = x;
+						runValue = std::abs(value);
+					} else if (std::abs(value) < runValue) {
+						runX = x;
+						runValue = std::abs(value);
+					}
+				} else {
+					if (inRun && !runHasRoot)
+						add(runX);
+					inRun = false;
 				}
-				prev = curr;
+				previousX = x;
+				previous = value;
 			}
+			if (inRun && !runHasRoot)
+				add(runX);
 			return roots;
 		}
-		Vector<Real> GetLocalOptimums(Real x1, Real x2, Real eps = 1e-6) {
+		Vector<Real> GetLocalOptimums(Real x1, Real x2, Real eps = Precision::LooseTolerance) {
 			Vector<Real> optimums;
 
 			// Create a wrapper for f'(x) to find critical points where f'(x) = 0
@@ -340,14 +399,14 @@ namespace MML {
 
 			// For each critical point, verify it's a local optimum using second derivative test
 			for (Real x : criticalPoints) {
-				if (isLocalOptimum(x, eps)) {
+				if (IsLocalOptimum(x, eps)) {
 					optimums.push_back(x);
 				}
 			}
 
 			return optimums;
 		}
-		std::vector<CriticalPoint> GetLocalOptimumsClassified(Real x1, Real x2, Real eps = 1e-6) {
+		std::vector<CriticalPoint> GetLocalOptimumsClassified(Real x1, Real x2, Real eps = Precision::LooseTolerance) {
 			std::vector<CriticalPoint> classified;
 
 			// Create a wrapper for f'(x) to find critical points where f'(x) = 0
@@ -360,20 +419,14 @@ namespace MML {
 
 			// For each critical point, verify it's a local optimum and classify
 			for (Real x : criticalPoints) {
-				if (isLocalOptimum(x, eps)) {
+				if (IsLocalOptimum(x, eps)) {
 					CriticalPoint cp;
 					cp.x = x;
 					cp.value = _f(x);
 
-					// Classify using second derivative test
-					Real secDeriv = Derivation::NSecDer4(_f, x);
-
-					if (secDeriv > eps)
-						cp.type = CriticalPointType::LOCAL_MINIMUM;
-					else if (secDeriv < -eps)
-						cp.type = CriticalPointType::LOCAL_MAXIMUM;
-					else
-						cp.type = CriticalPointType::SADDLE_POINT; // Very rare in 1D
+					// IsLocalOptimum() has found the same sign of f'' on both sides. At x itself f'' can be zero, as for x^4.
+					cp.type = Derivation::NSecDer4(_f, x + 4 * eps) > 0 ? CriticalPointType::LOCAL_MINIMUM
+					                                                   : CriticalPointType::LOCAL_MAXIMUM;
 
 					classified.push_back(cp);
 				}
@@ -381,7 +434,7 @@ namespace MML {
 
 			return classified;
 		}
-		Vector<Real> GetInflectionPoints(Real x1, Real x2, Real eps = 1e-6) {
+		Vector<Real> GetInflectionPoints(Real x1, Real x2, Real eps = Precision::LooseTolerance) {
 			Vector<Real> inflection_points;
 
 			// Create a wrapper for f''(x) to find inflection points where f''(x) = 0
@@ -394,7 +447,7 @@ namespace MML {
 
 			// For each candidate, verify it's an inflection point (concavity changes)
 			for (Real x : candidates) {
-				if (isInflectionPoint(x, eps)) {
+				if (IsInflectionPoint(x, eps)) {
 					inflection_points.push_back(x);
 				}
 			}
@@ -402,21 +455,22 @@ namespace MML {
 			return inflection_points;
 		}
 
-		bool isDefinedAtPoint(Real x) const {
+		bool IsDefinedAtPoint(Real x) const {
 			Real y = _f(x);
 			return !std::isnan(y) && !std::isinf(y);
 		}
-		bool isDerivativeDefinedAtPoint(Real x, Real eps = 1e-6) const {
+		bool IsDerivativeDefinedAtPoint(Real x, Real eps = Precision::LooseTolerance) const {
+			ValidateProbe(x, eps);
 			// Derivative exists at x if left and right derivatives exist and are equal
 			// Left derivative:  lim (h→0-) [f(x+h) - f(x)] / h
 			// Right derivative: lim (h→0+) [f(x+h) - f(x)] / h
 
-			if (!isDefinedAtPoint(x))
+			if (!IsDefinedAtPoint(x))
 				return false;
 
 			// Check if function is defined in a neighborhood
 			Real h = eps * 10;
-			if (!isDefinedAtPoint(x - h) || !isDefinedAtPoint(x + h))
+			if (!IsDefinedAtPoint(x - h) || !IsDefinedAtPoint(x + h))
 				return false;
 
 			// Compute left and right derivatives using NDer2
@@ -429,21 +483,22 @@ namespace MML {
 
 			// Check if left and right derivatives match (within tolerance)
 			Real deriv_diff = std::abs(leftDeriv - rightDeriv);
-			Real avg_deriv = (std::abs(leftDeriv) + std::abs(rightDeriv)) / 2.0;
+			Real avg_deriv = (std::abs(leftDeriv) + std::abs(rightDeriv)) / MML::Real(2.0);
 
 			// Use relative tolerance for large derivatives, absolute for small
 			Real tolerance = eps * 100 + eps * 100 * avg_deriv;
 
 			return deriv_diff < tolerance;
 		}
-		bool isContinuousAtPoint(Real x, Real eps) const {
+		bool IsContinuousAtPoint(Real x, Real eps) const {
+			ValidateProbe(x, eps);
 			// Function is continuous at x if:
 			// lim(h→0) f(x+h) = f(x) and lim(h→0) f(x-h) = f(x)
 			//
 			// We use epsilon-delta definition: for any eps > 0, there exists delta > 0
 			// such that |x - y| < delta => |f(x) - f(y)| < eps
 
-			if (!isDefinedAtPoint(x))
+			if (!IsDefinedAtPoint(x))
 				return false;
 
 			// Use safe evaluation for the center point
@@ -516,48 +571,58 @@ namespace MML {
 
 			return false;
 		}
-		bool isLocalOptimum(Real x, Real eps) const {
+		bool IsLocalOptimum(Real x, Real eps) const {
+			ValidateProbe(x, eps);
 			// For a local optimum:
-			// 1. First derivative must be (approximately) zero: f'(x) ≈ 0
+			// 1. First derivative must be (approximately) zero: f'(x) ≈ 0, or no larger than it can be at
+			//    the distance eps from the stationary point, which is eps * |f''(x)|
 			// 2. Second derivative must be non-zero with consistent sign: f''(x) ≠ 0
 			//    - f''(x) > 0 => local minimum
 			//    - f''(x) < 0 => local maximum
 
 			// Check first derivative is near zero
 			Real first_der = Derivation::NDer4(_f, x);
-			if (std::abs(first_der) > eps)
-				return false; // Not a stationary point
+			if (!std::isfinite(first_der))
+				return false;
 
 			// Check second derivative has consistent sign (non-zero)
 			Real left_sec_der = Derivation::NSecDer4(_f, x - 4 * eps);
 			Real right_sec_der = Derivation::NSecDer4(_f, x + 4 * eps);
 
+			if (std::abs(first_der) > eps * std::max({Real(1), std::abs(left_sec_der), std::abs(right_sec_der)}))
+				return false; // Not a stationary point
+
 			// Both should have the same sign AND be non-zero
-			return left_sec_der * right_sec_der > 0;
+			return std::isfinite(left_sec_der) && std::isfinite(right_sec_der) &&
+			       left_sec_der != 0 && right_sec_der != 0 &&
+			       std::signbit(left_sec_der) == std::signbit(right_sec_der);
 		}
-		bool isInflectionPoint(Real x, Real eps) const {
+		bool IsInflectionPoint(Real x, Real eps) const {
+			ValidateProbe(x, eps);
 			// Inflection point: second derivative changes sign (concavity changes)
 			// Note: First derivative does NOT need to be zero (that's for stationary points)
 			Real left_sec_der = Derivation::NSecDer4(_f, x - 4 * eps);
 			Real right_sec_der = Derivation::NSecDer4(_f, x + 4 * eps);
 
 			// Check if second derivatives have opposite signs (sign change)
-			return left_sec_der * right_sec_der < 0;
+			return std::isfinite(left_sec_der) && std::isfinite(right_sec_der) &&
+			       left_sec_der != 0 && right_sec_der != 0 &&
+			       std::signbit(left_sec_der) != std::signbit(right_sec_der);
 		}
-		bool isContinuous(Real x1, Real x2, int numPoints, Real eps = 1e-6, std::vector<Real>* discontinuities = nullptr) const {
+		bool AppearsContinuous(Real x1, Real x2, int numPoints, Real eps = Precision::LooseTolerance, std::vector<Real>* discontinuities = nullptr) const {
+			ValidateSampling(x1, x2, numPoints, eps);
 			// Multi-stage approach to detect discontinuities:
 			// 1) Sample at numPoints
-			// 2) Check continuity at each point using isContinuousAtPoint()
+			// 2) Check continuity at each point using IsContinuousAtPoint()
 			// 3) Adaptive refinement where suspicious behavior detected
 
 			bool allContinuous = true;
-			Real step = (x2 - x1) / numPoints;
 			std::vector<Real> suspiciousPoints;
 
 			// Stage 1: Initial sampling
-			for (int i = 0; i <= numPoints; i++) {
-				Real x = x1 + i * step;
-				if (!isContinuousAtPoint(x, eps)) {
+			for (std::size_t i = 0; i <= static_cast<std::size_t>(numPoints); i++) {
+				Real x = SamplePoint(x1, x2, i, numPoints);
+				if (!IsContinuousAtPoint(x, eps)) {
 					allContinuous = false;
 					suspiciousPoints.push_back(x);
 				}
@@ -566,9 +631,9 @@ namespace MML {
 			// Stage 2: Check for sign changes in derivative (potential discontinuities)
 			// Sample derivative at midpoints to catch jump discontinuities
 			for (int i = 0; i < numPoints; i++) {
-				Real x_left = x1 + i * step;
-				Real x_right = x1 + (i + 1) * step;
-				Real x_mid = (x_left + x_right) / 2.0;
+				Real x_left = SamplePoint(x1, x2, i, numPoints);
+				Real x_right = SamplePoint(x1, x2, i + 1, numPoints);
+				Real x_mid = SamplePoint(x_left, x_right, 1, 2);
 
 				// Check for large derivative changes (potential discontinuity)
 				Real der_left = Derivation::NDer2(_f, x_left);
@@ -577,7 +642,7 @@ namespace MML {
 				// If derivative changes dramatically or function value jumps
 				Real val_left = _f(x_left);
 				Real val_right = _f(x_right);
-				Real val_mid = _f(x_mid);
+				(void)_f(x_mid);
 
 				// Check for non-smooth behavior (jump or cusp)
 				bool potentialJump = std::abs(val_right - val_left) > 10 * eps * std::abs(val_left + val_right);
@@ -585,7 +650,7 @@ namespace MML {
 
 				if (potentialJump || derivativeJump) {
 					// Refine search in this interval
-					if (!isContinuousAtPoint(x_mid, eps)) {
+					if (!IsContinuousAtPoint(x_mid, eps)) {
 						allContinuous = false;
 						// Avoid duplicates
 						if (std::find(suspiciousPoints.begin(), suspiciousPoints.end(), x_mid) == suspiciousPoints.end()) {
@@ -596,29 +661,24 @@ namespace MML {
 			}
 
 			// Return discontinuity locations if requested
-			if (discontinuities != nullptr && !suspiciousPoints.empty()) {
+			if (discontinuities != nullptr) {
 				*discontinuities = suspiciousPoints;
 			}
 
 			return allContinuous;
 		}
-		bool isMonotonic(Real x1, Real x2, int numPoints) const {
-			Real step = (x2 - x1) / numPoints;
-			Real prev = _f(x1 + step);
-			if (_f(x1) < _f(x1 + step)) {
-				for (int i = 2; i < numPoints; i++) {
-					Real curr = _f(x1 + i * step);
-					if (curr < prev)
-						return false;
-					prev = curr;
-				}
-			} else {
-				for (int i = 2; i < numPoints; i++) {
-					Real curr = _f(x1 + i * step);
-					if (curr > prev)
-						return false;
-					prev = curr;
-				}
+		/// Non-strict ordering on numPoints subdivisions, including both endpoints.
+		bool IsMonotonicOnSamples(Real x1, Real x2, int numPoints) const {
+			ValidateSampling(x1, x2, numPoints);
+			Real previous = _f(x1);
+			if (!std::isfinite(previous))
+				return false;
+			int direction = 0;
+			for (std::size_t i = 1; i <= static_cast<std::size_t>(numPoints); i++) {
+				const Real current = _f(SamplePoint(x1, x2, i, numPoints));
+				if (!std::isfinite(current) || !UpdateSampleDirection(previous, current, direction))
+					return false;
+				previous = current;
 			}
 			return true;
 		}
@@ -627,20 +687,18 @@ namespace MML {
 		/// Complexity: O(N) function evaluations.
 		/// @param x1 Start of interval
 		/// @param x2 End of interval
-		/// @param numPoints Number of sample points
+		/// @param numPoints Positive subdivision count (both endpoints are sampled)
 		/// @return Minimum value found (ignoring overflow/NaN values), or NaN if all invalid
 		Real MinInNPoints(Real x1, Real x2, int numPoints) {
-			Real step = (x2 - x1) / numPoints;
+			ValidateSampling(x1, x2, numPoints);
 			Real min = std::numeric_limits<Real>::max();
 			bool foundValid = false;
 
-			for (int i = 0; i <= numPoints; i++) {
-				SafeEvalResult evalResult = SafeEvaluate(_f, x1 + i * step);
+			for (std::size_t i = 0; i <= static_cast<std::size_t>(numPoints); i++) {
+				SafeEvalResult evalResult = SafeEvaluate(_f, SamplePoint(x1, x2, i, numPoints), std::numeric_limits<Real>::max());
 				if (evalResult.isValid) {
-					if (evalResult.value < min) {
-						min = evalResult.value;
-						foundValid = true;
-					}
+					min = std::min(min, evalResult.value);
+					foundValid = true;
 				}
 			}
 			return foundValid ? min : std::numeric_limits<Real>::quiet_NaN();
@@ -650,20 +708,18 @@ namespace MML {
 		/// Complexity: O(N) function evaluations.
 		/// @param x1 Start of interval
 		/// @param x2 End of interval
-		/// @param numPoints Number of sample points
+		/// @param numPoints Positive subdivision count (both endpoints are sampled)
 		/// @return Maximum value found (ignoring overflow/NaN values), or NaN if all invalid
 		Real MaxInNPoints(Real x1, Real x2, int numPoints) {
-			Real step = (x2 - x1) / numPoints;
+			ValidateSampling(x1, x2, numPoints);
 			Real max = std::numeric_limits<Real>::lowest();
 			bool foundValid = false;
 
-			for (int i = 0; i <= numPoints; i++) {
-				SafeEvalResult evalResult = SafeEvaluate(_f, x1 + i * step);
+			for (std::size_t i = 0; i <= static_cast<std::size_t>(numPoints); i++) {
+				SafeEvalResult evalResult = SafeEvaluate(_f, SamplePoint(x1, x2, i, numPoints), std::numeric_limits<Real>::max());
 				if (evalResult.isValid) {
-					if (evalResult.value > max) {
-						max = evalResult.value;
-						foundValid = true;
-					}
+					max = std::max(max, evalResult.value);
+					foundValid = true;
 				}
 			}
 			return foundValid ? max : std::numeric_limits<Real>::quiet_NaN();
@@ -675,173 +731,39 @@ namespace MML {
 
 		// Compute left limit: lim(x→a⁻) f(x)
 		// With overflow protection for singularities
-		Real ComputeLeftLimit(Real x, Real eps = 1e-6, int maxSteps = 20) const {
-			// Approach from the left with decreasing step sizes
-			Real h = eps * 100;
-			Real prevValue = std::numeric_limits<Real>::quiet_NaN();
-			int stableCount = 0;
-			int overflowCount = 0;
-			const Real overflowThreshold = 1e150;  // Values beyond this suggest infinite limit
-
-			for (int i = 0; i < maxSteps; i++) {
-				Real testPoint = x - h;
-				
-				// Use safe evaluation with overflow detection
-				SafeEvalResult evalResult = SafeEvaluate(_f, testPoint, overflowThreshold);
-				
-				if (!evalResult.isValid) {
-					if (evalResult.isOverflow) {
-						overflowCount++;
-						// If we consistently get overflow, the limit is infinite
-						if (overflowCount >= 3)
-							return std::numeric_limits<Real>::infinity();
-					}
-					if (evalResult.isNaN)
-						return std::numeric_limits<Real>::quiet_NaN();
-					// Try with smaller h for potential underflow
-					h /= 2.0;
-					continue;
-				}
-
-				Real value = evalResult.value;
-
-				// Check for convergence with overflow-safe difference
-				if (!std::isnan(prevValue)) {
-					Real diff = SafeDifference(value, prevValue);
-					
-					// If difference computation overflowed, values are diverging
-					if (std::isinf(diff)) {
-						overflowCount++;
-						if (overflowCount >= 3)
-							return std::numeric_limits<Real>::infinity();
-						h /= 2.0;
-						continue;
-					}
-					
-					Real tolerance = eps * (1.0 + std::abs(value));
-
-					if (diff < tolerance) {
-						stableCount++;
-						if (stableCount >= 3) // Require 3 stable iterations
-							return value;
-					} else {
-						stableCount = 0;
-					}
-				}
-
-				prevValue = value;
-				h /= 2.0;
-			}
-
-			// Return best approximation, or infinity if we detected overflow trend
-			if (overflowCount >= 2 && !std::isnan(prevValue) && std::abs(prevValue) > overflowThreshold)
-				return (prevValue > 0) ? std::numeric_limits<Real>::infinity() 
-				                        : -std::numeric_limits<Real>::infinity();
-			
-			return prevValue; // Best approximation
+		Real ComputeLeftLimit(Real x, Real eps = Precision::LooseTolerance, int maxSteps = 20) const {
+			return ComputeOneSidedLimit(x, eps, maxSteps, true);
 		}
 
 		// Compute right limit: lim(x→a⁺) f(x)
 		// With overflow protection for singularities
-		Real ComputeRightLimit(Real x, Real eps = 1e-6, int maxSteps = 20) const {
-			// Approach from the right with decreasing step sizes
-			Real h = eps * 100;
-			Real prevValue = std::numeric_limits<Real>::quiet_NaN();
-			int stableCount = 0;
-			int overflowCount = 0;
-			const Real overflowThreshold = 1e150;  // Values beyond this suggest infinite limit
-
-			for (int i = 0; i < maxSteps; i++) {
-				Real testPoint = x + h;
-				
-				// Use safe evaluation with overflow detection
-				SafeEvalResult evalResult = SafeEvaluate(_f, testPoint, overflowThreshold);
-				
-				if (!evalResult.isValid) {
-					if (evalResult.isOverflow) {
-						overflowCount++;
-						// If we consistently get overflow, the limit is infinite
-						if (overflowCount >= 3)
-							return std::numeric_limits<Real>::infinity();
-					}
-					if (evalResult.isNaN)
-						return std::numeric_limits<Real>::quiet_NaN();
-					// Try with smaller h for potential underflow
-					h /= 2.0;
-					continue;
-				}
-
-				Real value = evalResult.value;
-
-				// Check for convergence with overflow-safe difference
-				if (!std::isnan(prevValue)) {
-					Real diff = SafeDifference(value, prevValue);
-					
-					// If difference computation overflowed, values are diverging
-					if (std::isinf(diff)) {
-						overflowCount++;
-						if (overflowCount >= 3)
-							return std::numeric_limits<Real>::infinity();
-						h /= 2.0;
-						continue;
-					}
-					
-					Real tolerance = eps * (1.0 + std::abs(value));
-
-					if (diff < tolerance) {
-						stableCount++;
-						if (stableCount >= 3) // Require 3 stable iterations
-							return value;
-					} else {
-						stableCount = 0;
-					}
-				}
-
-				prevValue = value;
-				h /= 2.0;
-			}
-
-			// Return best approximation, or infinity if we detected overflow trend
-			if (overflowCount >= 2 && !std::isnan(prevValue) && std::abs(prevValue) > overflowThreshold)
-				return (prevValue > 0) ? std::numeric_limits<Real>::infinity() 
-				                        : -std::numeric_limits<Real>::infinity();
-			
-			return prevValue; // Best approximation
+		Real ComputeRightLimit(Real x, Real eps = Precision::LooseTolerance, int maxSteps = 20) const {
+			return ComputeOneSidedLimit(x, eps, maxSteps, false);
 		}
 
 		// Classify a discontinuity at point x
-		DiscontinuityPoint ClassifyDiscontinuity(Real x, Real eps = 1e-6) const {
+		DiscontinuityPoint ClassifyDiscontinuity(Real x, Real eps = Precision::LooseTolerance) const {
 			DiscontinuityPoint disc;
 			disc.x = x;
-			disc.valueAtPoint = isDefinedAtPoint(x) ? _f(x) : std::numeric_limits<Real>::quiet_NaN();
+			disc.valueAtPoint = IsDefinedAtPoint(x) ? _f(x) : std::numeric_limits<Real>::quiet_NaN();
 			disc.leftLimit = ComputeLeftLimit(x, eps);
 			disc.rightLimit = ComputeRightLimit(x, eps);
 			disc.jumpSize = 0.0;
 
-			// Check if limits exist (are finite)
-			bool leftLimitExists = !std::isnan(disc.leftLimit) && !std::isinf(disc.leftLimit);
-			bool rightLimitExists = !std::isnan(disc.rightLimit) && !std::isinf(disc.rightLimit);
-
-			// Check if limits are very large (approaching infinity)
-			const Real largeThreshold = 1e10;
-			bool leftLimitVeryLarge = std::abs(disc.leftLimit) > largeThreshold;
-			bool rightLimitVeryLarge = std::abs(disc.rightLimit) > largeThreshold;
-
 			// Classify discontinuity type
-			if (!leftLimitExists && !rightLimitExists) {
-				disc.type = DiscontinuityType::OSCILLATORY; // Or could be UNKNOWN
-			} else if (!leftLimitExists || !rightLimitExists || leftLimitVeryLarge || rightLimitVeryLarge) {
-				// At least one limit is infinite or doesn't exist
-				disc.type = DiscontinuityType::INFINITE;
-			} else if (std::abs(disc.leftLimit - disc.rightLimit) > eps * 1000 * (1.0 + std::abs(disc.leftLimit))) {
+			if (std::isinf(disc.leftLimit) || std::isinf(disc.rightLimit)) {
+				disc.type = DiscontinuityType::Infinite;
+			} else if (std::isnan(disc.leftLimit) || std::isnan(disc.rightLimit)) {
+				disc.type = DiscontinuityType::UNKNOWN;
+			} else if (SafeDifference(disc.leftLimit, disc.rightLimit) > eps * 1000 * (Real(1) + std::abs(disc.leftLimit))) {
 				// Limits exist but differ significantly - JUMP discontinuity
 				disc.type = DiscontinuityType::JUMP;
-				disc.jumpSize = std::abs(disc.rightLimit - disc.leftLimit);
+				disc.jumpSize = SafeDifference(disc.rightLimit, disc.leftLimit);
 			} else {
 				// Limits exist and agree
-				Real limitValue = (disc.leftLimit + disc.rightLimit) / 2.0;
+				Real limitValue = disc.leftLimit / Real(2) + disc.rightLimit / Real(2);
 
-				if (!isDefinedAtPoint(x)) {
+				if (!IsDefinedAtPoint(x)) {
 					disc.type = DiscontinuityType::REMOVABLE; // Undefined at point
 				} else if (std::abs(_f(x) - limitValue) > eps * 1000 * (1.0 + std::abs(limitValue))) {
 					disc.type = DiscontinuityType::REMOVABLE; // Value differs from limit
@@ -855,28 +777,29 @@ namespace MML {
 		}
 
 		// Find all discontinuities in an interval
-		std::vector<DiscontinuityPoint> FindDiscontinuities(Real x1, Real x2, int numPoints = 1000, Real eps = 1e-6) {
+		std::vector<DiscontinuityPoint> FindDiscontinuityCandidates(Real x1, Real x2, int numPoints = 1000, Real eps = Precision::LooseTolerance) const {
+			ValidateSampling(x1, x2, numPoints, eps);
 			std::vector<DiscontinuityPoint> discontinuities;
-			Real step = (x2 - x1) / numPoints;
 
 			// Stage 1: Check each sample point for continuity
 			std::vector<Real> candidates;
-			for (int i = 0; i <= numPoints; i++) {
-				Real x = x1 + i * step;
-				if (!isContinuousAtPoint(x, eps)) {
+			for (std::size_t i = 0; i <= static_cast<std::size_t>(numPoints); i++) {
+				Real x = SamplePoint(x1, x2, i, numPoints);
+				if (!IsContinuousAtPoint(x, eps)) {
 					candidates.push_back(x);
 				}
 			}
 
 			// Stage 2: Check between sample points for rapid changes (potential jumps)
 			for (int i = 0; i < numPoints; i++) {
-				Real x_left = x1 + i * step;
-				Real x_right = x1 + (i + 1) * step;
-				Real x_mid = (x_left + x_right) / 2.0;
+				Real x_left = SamplePoint(x1, x2, i, numPoints);
+				Real x_right = SamplePoint(x1, x2, i + 1, numPoints);
+				Real x_mid = SamplePoint(x_left, x_right, 1, 2);
+				Real step = x_right - x_left;
 
-				if (!isDefinedAtPoint(x_left) || !isDefinedAtPoint(x_right)) {
+				if (!IsDefinedAtPoint(x_left) || !IsDefinedAtPoint(x_right)) {
 					// If points aren't defined, check the midpoint
-					if (!isContinuousAtPoint(x_mid, eps)) {
+					if (!IsContinuousAtPoint(x_mid, eps)) {
 						bool alreadyFound = false;
 						for (const auto& candX : candidates) {
 							if (std::abs(candX - x_mid) < step / 2.0) {
@@ -905,8 +828,8 @@ namespace MML {
 				if (std::abs(val_right - val_left) > jumpThreshold) {
 					// Potential discontinuity - check multiple points in this interval
 					for (int j = 1; j <= 4; j++) {
-						Real x_test = x_left + (j / 5.0) * (x_right - x_left);
-						if (!isContinuousAtPoint(x_test, eps)) {
+						Real x_test = SamplePoint(x_left, x_right, j, 5);
+						if (!IsContinuousAtPoint(x_test, eps)) {
 							// Avoid duplicates
 							bool alreadyFound = false;
 							for (const auto& candX : candidates) {
@@ -935,73 +858,11 @@ namespace MML {
 			return discontinuities;
 		}
 
-		// Print detailed continuity analysis for an interval
-		void PrintContinuityAnalysis(Real x1, Real x2, int numPoints = 1000, Real eps = 1e-6) {
-			std::cout << std::fixed << std::setprecision(6);
-			std::cout << "\n=== CONTINUITY ANALYSIS ===" << std::endl;
-			std::cout << "Interval: [" << x1 << ", " << x2 << "]" << std::endl;
-			std::cout << "Sample points: " << numPoints << std::endl;
-			std::cout << "Tolerance: " << eps << "\n" << std::endl;
-
-			auto discontinuities = FindDiscontinuities(x1, x2, numPoints, eps);
-
-			if (discontinuities.empty()) {
-				std::cout << "✓ Function is CONTINUOUS throughout the interval." << std::endl;
-			} else {
-				std::cout << "✗ Function has " << discontinuities.size() << " discontinuity point(s):\n" << std::endl;
-
-				for (size_t i = 0; i < discontinuities.size(); i++) {
-					const auto& disc = discontinuities[i];
-					std::cout << "Discontinuity #" << (i + 1) << " at x = " << disc.x << std::endl;
-
-					// Print type
-					std::cout << "  Type: ";
-					switch (disc.type) {
-					case DiscontinuityType::JUMP:
-						std::cout << "JUMP (jump size: " << disc.jumpSize << ")" << std::endl;
-						break;
-					case DiscontinuityType::REMOVABLE:
-						std::cout << "REMOVABLE" << std::endl;
-						break;
-					case DiscontinuityType::INFINITE:
-						std::cout << "INFINITE" << std::endl;
-						break;
-					case DiscontinuityType::OSCILLATORY:
-						std::cout << "OSCILLATORY (limit does not exist)" << std::endl;
-						break;
-					case DiscontinuityType::UNKNOWN:
-						std::cout << "UNKNOWN" << std::endl;
-						break;
-					}
-
-					// Print limits
-					std::cout << "  Left limit:  ";
-					if (std::isnan(disc.leftLimit))
-						std::cout << "undefined (NaN)" << std::endl;
-					else if (std::isinf(disc.leftLimit))
-						std::cout << (disc.leftLimit > 0 ? "+∞" : "-∞") << std::endl;
-					else
-						std::cout << disc.leftLimit << std::endl;
-
-					std::cout << "  Right limit: ";
-					if (std::isnan(disc.rightLimit))
-						std::cout << "undefined (NaN)" << std::endl;
-					else if (std::isinf(disc.rightLimit))
-						std::cout << (disc.rightLimit > 0 ? "+∞" : "-∞") << std::endl;
-					else
-						std::cout << disc.rightLimit << std::endl;
-
-					std::cout << "  f(" << disc.x << "):      ";
-					if (std::isnan(disc.valueAtPoint))
-						std::cout << "undefined" << std::endl;
-					else if (std::isinf(disc.valueAtPoint))
-						std::cout << (disc.valueAtPoint > 0 ? "+∞" : "-∞") << std::endl;
-					else
-						std::cout << disc.valueAtPoint << std::endl;
-
-					std::cout << std::endl;
-				}
-			}
+		/// Sampled candidates and search metadata; absence of candidates is not a continuity proof.
+		ContinuityAnalysisResult AnalyzeContinuity(Real x1, Real x2, int numSubintervals = 1000,
+		                                          Real eps = Precision::LooseTolerance) const {
+			ValidateSampling(x1, x2, numSubintervals, eps);
+			return {x1, x2, numSubintervals, eps, FindDiscontinuityCandidates(x1, x2, numSubintervals, eps)};
 		}
 
 		// If given a periodic function, calculates the average period of the roots
@@ -1016,7 +877,7 @@ namespace MML {
 			Vector<Real> roots(numFoundRoots);
 			Vector<Real> rootDiffs(numFoundRoots - 1);
 			for (int i = 0; i < numFoundRoots; i++) {
-				roots[i] = RootFinding::FindRootBisection(_f, root_brack_x1[i], root_brack_x2[i], 1e-7);
+				roots[i] = RootFinding::FindRootBisection(_f, root_brack_x1[i], root_brack_x2[i], Precision::ModerateTolerance);
 
 				if (i > 0)
 					rootDiffs[i - 1] = roots[i] - roots[i - 1];
@@ -1027,60 +888,91 @@ namespace MML {
 
 			return Statistics::Avg(rootDiffs);
 		}
+		[[deprecated("use IsMonotonicOnSamples(); this is a sampling test, not a proof")]]
+		bool IsMonotonic(Real x1, Real x2, int numPoints) const {
+			return IsMonotonicOnSamples(x1, x2, numPoints);
+		}
+		[[deprecated("use AppearsContinuous(); this is a sampling heuristic, not a proof")]]
+		bool IsContinuous(Real x1, Real x2, int numPoints, Real eps = Precision::LooseTolerance,
+		                  std::vector<Real>* discontinuities = nullptr) const {
+			return AppearsContinuous(x1, x2, numPoints, eps, discontinuities);
+		}
+		[[deprecated("use FindDiscontinuityCandidates(); classifications are numerical estimates")]]
+		std::vector<DiscontinuityPoint> FindDiscontinuities(Real x1, Real x2, int numPoints = 1000,
+		                                                  Real eps = Precision::LooseTolerance) const {
+			return FindDiscontinuityCandidates(x1, x2, numPoints, eps);
+		}
+
+		// ---- Deprecated 2.0 spellings (CONTRACT_POLICY section 11: predicates are PascalCase) ----
+		[[deprecated("use IsDefinedAtPoint()")]]
+		bool isDefinedAtPoint(Real x) const { return IsDefinedAtPoint(x); }
+		[[deprecated("use IsDerivativeDefinedAtPoint()")]]
+		bool isDerivativeDefinedAtPoint(Real x, Real eps = Precision::LooseTolerance) const { return IsDerivativeDefinedAtPoint(x, eps); }
+		[[deprecated("use IsContinuousAtPoint()")]]
+		bool isContinuousAtPoint(Real x, Real eps) const { return IsContinuousAtPoint(x, eps); }
+		[[deprecated("use IsLocalOptimum()")]]
+		bool isLocalOptimum(Real x, Real eps) const { return IsLocalOptimum(x, eps); }
+		[[deprecated("use IsInflectionPoint()")]]
+		bool isInflectionPoint(Real x, Real eps) const { return IsInflectionPoint(x, eps); }
+		[[deprecated("use AppearsContinuous()")]]
+		bool isContinuous(Real x1, Real x2, int numPoints, Real eps = Precision::LooseTolerance, std::vector<Real>* discontinuities = nullptr) const { return AppearsContinuous(x1, x2, numPoints, eps, discontinuities); }
+		[[deprecated("use IsMonotonicOnSamples()")]]
+		bool isMonotonic(Real x1, Real x2, int numPoints) const { return IsMonotonicOnSamples(x1, x2, numPoints); }
+
 	};
 
 	class RealFunctionComparer {
 		IRealFunction& _f1;
 		IRealFunction& _f2;
 
+		static Real SampleStep(Real a, Real b, int numPoints) {
+			if (!std::isfinite(a) || !std::isfinite(b) || numPoints <= 0)
+				throw std::invalid_argument("Function comparison requires finite bounds and a positive number of points");
+			return (b - a) / numPoints;
+		}
+		/// The larger value; an undefined (NaN) difference is kept, not skipped.
+		static Real Larger(Real max, Real value) { return value > max || std::isnan(value) ? value : max; }
+		Real AbsDiff(Real x) const { return std::abs(_f1(x) - _f2(x)); }
+		Real RelDiff(Real x) const {
+			const Real value = _f1(x);
+			return value != 0 ? std::abs(value - _f2(x)) / std::abs(value) : Real(0);
+		}
+
 	public:
 		RealFunctionComparer(IRealFunction& f1, IRealFunction& f2)
 			: _f1(f1)
 			, _f2(f2) {}
 
-		Real getAbsDiffSum(Real a, Real b, int numPoints) {
-			Real step = (b - a) / numPoints;
+		/// Sums and averages use the numPoints samples a + i * (b - a) / numPoints for 0 <= i < numPoints.
+		/// The maxima also include b. Relative differences skip the points where the first function is zero.
+		Real getAbsDiffSum(Real a, Real b, int numPoints) const {
+			const Real step = SampleStep(a, b, numPoints);
 			Real sum = 0.0;
-
 			for (int i = 0; i < numPoints; i++)
-				sum += std::abs(_f1(a + i * step) - _f2(a + i * step));
-
+				sum += AbsDiff(a + i * step);
 			return sum;
 		}
-		Real getAbsDiffAvg(Real a, Real b, int numPoints) { return getAbsDiffSum(a, b, numPoints) / numPoints; }
-		Real getAbsDiffMax(Real a, Real b, int numPoints) {
-			Real step = (b - a) / numPoints;
-			Real max = std::abs(_f1(a) - _f2(a));
-
-			for (int i = 0; i < numPoints; i++) {
-				Real diff = std::abs(_f1(a + i * step) - _f2(a + i * step));
-				if (diff > max)
-					max = diff;
-			}
+		Real getAbsDiffAvg(Real a, Real b, int numPoints) const { return getAbsDiffSum(a, b, numPoints) / numPoints; }
+		Real getAbsDiffMax(Real a, Real b, int numPoints) const {
+			const Real step = SampleStep(a, b, numPoints);
+			Real max = AbsDiff(b);
+			for (int i = 0; i < numPoints; i++)
+				max = Larger(max, AbsDiff(a + i * step));
 			return max;
 		}
-		Real getRelDiffSum(Real a, Real b, int numPoints) {
-			Real step = (b - a) / numPoints;
+		Real getRelDiffSum(Real a, Real b, int numPoints) const {
+			const Real step = SampleStep(a, b, numPoints);
 			Real sum = 0.0;
-
 			for (int i = 0; i < numPoints; i++)
-				if (_f1(a + i * step) != 0.0)
-					sum += std::abs(_f1(a + i * step) - _f2(a + i * step)) / std::abs(_f1(a + i * step));
-
+				sum += RelDiff(a + i * step);
 			return sum;
 		}
-		Real getRelDiffAvg(Real a, Real b, int numPoints) { return getRelDiffSum(a, b, numPoints) / numPoints; }
-		Real getRelDiffMax(Real a, Real b, int numPoints) {
-			Real step = (b - a) / numPoints;
-			Real max = 0.0;
-
-			for (int i = 0; i < numPoints; i++) {
-				if (_f1(a + i * step) != 0.0) {
-					Real diff = std::abs(_f1(a + i * step) - _f2(a + i * step)) / std::abs(_f1(a + i * step));
-					if (diff > max)
-						max = diff;
-				}
-			}
+		Real getRelDiffAvg(Real a, Real b, int numPoints) const { return getRelDiffSum(a, b, numPoints) / numPoints; }
+		Real getRelDiffMax(Real a, Real b, int numPoints) const {
+			const Real step = SampleStep(a, b, numPoints);
+			Real max = RelDiff(b);
+			for (int i = 0; i < numPoints; i++)
+				max = Larger(max, RelDiff(a + i * step));
 			return max;
 		}
 

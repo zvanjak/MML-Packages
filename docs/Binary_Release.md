@@ -1,6 +1,6 @@
-# Binary prerelease installation
+# Binary release installation
 
-Download the archive for your platform and `SHA256SUMS` from the [v0.1.0-rc.5 prerelease](https://github.com/zvanjak/MML-Packages/releases/tag/v0.1.0-rc.5). Verify the downloaded archive against its entry in `SHA256SUMS` before extracting it. On Linux, `sha256sum -c SHA256SUMS` checks all three archives when downloaded together; on macOS use `shasum -a 256 -c SHA256SUMS`. On Windows, compare `Get-FileHash` with the corresponding entry. Extract the archive and use the directory named `MML-Packages-0.1.0-rc.5-<platform>-<abi>` as the installation prefix.
+Download the archive for your platform and `SHA256SUMS` from the [v0.1.1 release](https://github.com/zvanjak/MML-Packages/releases/tag/v0.1.1). Verify the downloaded archive against its entry in `SHA256SUMS` before extracting it. On Linux, `sha256sum -c SHA256SUMS` checks all three archives when downloaded together; on macOS use `shasum -a 256 -c SHA256SUMS`. On Windows, compare `Get-FileHash` with the corresponding entry. Extract the archive and use the directory named `MML-Packages-0.1.1-<platform>-<abi>` as the installation prefix.
 
 | Archive suffix | Tested environment | ABI requirement |
 | --- | --- | --- |
@@ -14,6 +14,6 @@ These are tested build environments, not a promise of compatibility with older o
 
 Point `CMAKE_PREFIX_PATH` at the extracted prefix and use `find_package(MMLPackages REQUIRED CONFIG)`. Link against `MML::Packages` for all five packages, or select `MML::Fourier`, `MML::Optimization`, `MML::PDE`, `MML::Statistics`, and `MML::Symbolic` individually. `MML::Core` and `MML::Ext` provide the bundled MML Core and extension headers. Installed targets propagate the static-build definition `MML_STATIC`; do not compile package implementation files into the consumer. The `docs_demos/` application also supports an extracted prefix through `MML_INSTALLED_PREFIX`.
 
-The prefix contains `include/`, `lib/`, `lib/cmake/MMLPackages/`, `licenses/`, and `share/mml-packages/release-manifest.json`. The manifest records the source commit, vendored MML snapshot digest, compiler, architecture, runtime and archive version; check it when troubleshooting a mismatch. The package and bundled MML Core are MIT licensed; both required notices are in the archive's `licenses/` directory. Keep those notices with redistributed copies.
+The prefix contains `include/`, `lib/`, `lib/cmake/MMLPackages/`, `licenses/`, and `share/mml-packages/release-manifest.json`. The manifest records the source commit, vendored MML snapshot digest, compiler, architecture, runtime and archive version; check it when troubleshooting a mismatch. The packages are under the MML-Packages License and the bundled MML Core is MIT licensed; both texts are in the archive's `licenses/` directory. Keep those notices with redistributed copies.
 
-See the [release notes](Release_Notes_v0.1.0-rc.5.md) for exact provenance, checksums and known limitations.
+See the notes of each [release](https://github.com/zvanjak/MML-Packages/releases) for its source revision and checksums.

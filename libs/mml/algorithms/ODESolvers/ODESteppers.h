@@ -13,10 +13,12 @@
 #define MML_ODE_STEPPERS_H
 
 #include <mml/MMLBase.h>
+#include <algorithm>
 #include <mml/base/AlgorithmTypes.h>
 #include <mml/interfaces/IODESystem.h>
 #include "ODERKCoefficients.h"
 #include "ODEStepperInfrastructure.h"
+#include <utility>
 
 namespace MML {
 
@@ -32,11 +34,14 @@ namespace MML {
 
 		// === Error Information ===
 		Real errMax = 0.0;	   ///< Maximum error ratio (for diagnostics)
-		int funcEvals = 0;	   ///< Number of function evaluations used
+		int funcEvals = 0;	   ///< Executed RHS calls, excluding the supplied initial derivative
 
 		// === Diagnostics (for single-step analysis) ===
 		AlgorithmStatus status = AlgorithmStatus::Success;  ///< Step status
 		std::string error_message;  ///< Error description (usually empty for steps)
+		int attemptedSteps = 1;    ///< Actual trials, including internal retries; legacy custom results describe one trial
+
+		int rejectedSteps() const { return attemptedSteps - (accepted ? 1 : 0); }
 	};
 
 	//===================================================================================
@@ -50,8 +55,40 @@ namespace MML {
 	/// - Dense output (interpolation within accepted steps)
 	/// - FSAL (First Same As Last) optimization support
 	class IAdaptiveStepper {
+		template<typename> friend class ODEAdaptiveIntegrator;
+		int _functionEvaluationLimit = std::numeric_limits<int>::max();
+		int _stepAttemptLimit = std::numeric_limits<int>::max();
+	protected:
+		mutable int _interpolationEvaluations = 0;
+		int _lastFunctionEvaluations = 0;
+		int _lastAttemptedSteps = 0;
+		int _lastRejectedSteps = 0;
+		ODEStepperDetail::CountingODESystem TrackEvaluations(const IODESystem& system) {
+			_lastFunctionEvaluations = _lastAttemptedSteps = _lastRejectedSteps = 0;
+			return ODEStepperDetail::CountingODESystem(system, _lastFunctionEvaluations, _functionEvaluationLimit);
+		}
+		void BeginAttempt() {
+			if (!CanRetry())
+				throw ResourceLimitError("Adaptive ODE step attempt counter exhausted");
+			++_lastAttemptedSteps;
+		}
+		bool CanRetry() const { return _lastAttemptedSteps < _stepAttemptLimit; }
+		void RejectAttempt() { ++_lastRejectedSteps; }
+		StepResult FinishStep(StepResult result) const {
+			result.funcEvals = _lastFunctionEvaluations;
+			result.attemptedSteps = _lastAttemptedSteps;
+			return result;
+		}
 	public:
 		virtual ~IAdaptiveStepper() = default;
+
+		/// RHS calls made by interpolate() since the last call of this function.
+		int takeInterpolationEvaluations() { return std::exchange(_interpolationEvaluations, 0); }
+		/// RHS calls in the last doStep, including work before an exception.
+		int getLastFunctionEvaluations() const { return _lastFunctionEvaluations; }
+		/// Trials started and error-control rejections, including work before an exception.
+		int getLastAttemptedSteps() const { return _lastAttemptedSteps; }
+		int getLastRejectedSteps() const { return _lastRejectedSteps; }
 
 		/// @brief Attempt a step from current state
 		/// @param t Current time
@@ -121,12 +158,14 @@ namespace MML {
 			, _n(sys.getDim())
 			, _haveFSAL(false) {
 			_stages.resize(DP::stages, Vector<Real>(_n));
-			_workspace.Resize(_n);
-			_xNew.Resize(_n);
-			_error.Resize(_n);
+			_workspace.resize(_n);
+			_xNew.resize(_n);
+			_error.resize(_n);
 		}
 
 		StepResult doStep(Real t, Vector<Real>& x, Vector<Real>& dxdt, Real htry, Real eps) override {
+			const auto system = TrackEvaluations(_sys);
+			ODEStepperDetail::ValidateStep(_n, t, x, dxdt, htry, eps);
 			StepResult result;
 			result.accepted = false;
 			result.funcEvals = 0;
@@ -134,22 +173,23 @@ namespace MML {
 			Real h = htry;
 			// Main step loop (retry with smaller h if rejected)
 			while (true) {
+				BeginAttempt();
 				// FSAL reuses the previous accepted step's final stage as this step's k1.
-				const Vector<Real>& initialDerivative = _haveFSAL ? _stages.back() : dxdt;
-				if (!_haveFSAL)
-					result.funcEvals++;
-				StageEvaluator::evaluate(_sys, t, x, h, initialDerivative, _stages, _workspace);
+				const bool reuseFSAL = _haveFSAL;
+				_haveFSAL = false;
+				const Vector<Real>& initialDerivative = reuseFSAL ? _stages.back() : dxdt;
+				StageEvaluator::evaluate(system, t, x, h, initialDerivative, _stages, _workspace);
 				StageEvaluator::combineSolution(x, h, _stages, _xNew);
 				StageEvaluator::combineError(h, _stages, _error);
-				result.funcEvals += DP::stages - 1;
 
 				// Error estimation
+				const Real scaleFloor = ODEStepperDetail::ErrorScaleFloor(eps, x, _xNew);
 				Real errMax = 0.0;
 				for (int i = 0; i < _n; i++) {
-					Real scale = std::abs(x[i]) + std::abs(h * _stages[0][i]) + Precision::DivisionSafetyThreshold;
-					errMax = std::max(errMax, std::abs(_error[i]) / scale);
+					const Real scale = ODEStepperDetail::RKErrorScale(x[i], _stages[0][i], h, _xNew[i], scaleFloor);
+					errMax = std::max(errMax, ODEStepperDetail::ErrorRatio(_error[i], scale));
 				}
-				errMax /= eps;
+				errMax = ODEStepperDetail::ErrorRatio(errMax, eps);
 				result.errMax = errMax;
 
 				if (errMax <= 1.0) {
@@ -158,22 +198,26 @@ namespace MML {
 					result.hDone = h;
 
 					_interpolator.setStep(t, h, x, _xNew, _stages);
+					result.hNext = _controller.acceptedStep(h, errMax);
 					x = _xNew;
 					dxdt = _stages.back();
 					_haveFSAL = true;
-					result.hNext = _controller.acceptedStep(h, errMax);
 					break;
 				}
 
-				h = _controller.rejectedStep(h, errMax);
+				RejectAttempt();
+				result.hDone = h;
+				result.hNext = _controller.rejectedStep(h, errMax);
 				_haveFSAL = false;
+				if (!CanRetry()) break;
+				h = result.hNext;
 
-				if (std::abs(h) < Constants::Eps) {
+				if (t + h == t) {
 					throw ODESolverError("Step size underflow in DormandPrince5_Stepper");
 				}
 			}
 
-			return result;
+			return FinishStep(std::move(result));
 		}
 
 		Vector<Real> interpolate(Real t) const override {
@@ -222,37 +266,42 @@ namespace MML {
 		Vector<Real> _dxNew;
 		StepSizeController _controller;
 		HermiteInterpolator _interpolator;
+		Real _tOld = 0;
+		Vector<Real> _xOld;
 
 	public:
 		explicit CashKarp_Stepper(const IODESystem& sys)
 			: _sys(sys)
 			, _n(sys.getDim()) {
 			_stages.resize(CK::stages, Vector<Real>(_n));
-			_workspace.Resize(_n);
-			_xNew.Resize(_n);
-			_error.Resize(_n);
-			_dxNew.Resize(_n);
+			_workspace.resize(_n);
+			_xNew.resize(_n);
+			_error.resize(_n);
+			_dxNew.resize(_n);
 		}
 
 		StepResult doStep(Real t, Vector<Real>& x, Vector<Real>& dxdt, Real htry, Real eps) override {
+			const auto system = TrackEvaluations(_sys);
+			ODEStepperDetail::ValidateStep(_n, t, x, dxdt, htry, eps);
 			StepResult result;
 			result.accepted = false;
 
 			Real h = htry;
 
 			while (true) {
-				StageEvaluator::evaluate(_sys, t, x, h, dxdt, _stages, _workspace);
+				BeginAttempt();
+				StageEvaluator::evaluate(system, t, x, h, dxdt, _stages, _workspace);
 				StageEvaluator::combineSolution(x, h, _stages, _xNew);
 				StageEvaluator::combineError(h, _stages, _error);
-				result.funcEvals += CK::stages;
 
 				// Error estimate
+				const Real scaleFloor = ODEStepperDetail::ErrorScaleFloor(eps, x, _xNew);
 				Real errMax = 0.0;
 				for (int i = 0; i < _n; i++) {
-					Real scale = std::abs(x[i]) + std::abs(h * dxdt[i]) + Precision::DivisionSafetyThreshold;
-					errMax = std::max(errMax, std::abs(_error[i]) / scale);
+					const Real scale = ODEStepperDetail::RKErrorScale(x[i], dxdt[i], h, _xNew[i], scaleFloor);
+					errMax = std::max(errMax, ODEStepperDetail::ErrorRatio(_error[i], scale));
 				}
-				errMax /= eps;
+				errMax = ODEStepperDetail::ErrorRatio(errMax, eps);
 				result.errMax = errMax;
 
 				if (errMax <= 1.0) {
@@ -260,27 +309,42 @@ namespace MML {
 					result.hDone = h;
 
 					// Cash-Karp is not FSAL; evaluate the endpoint derivative for Hermite output.
-					_sys.derivs(t + h, _xNew, _dxNew);
-					result.funcEvals++;
+					ODEStepperDetail::EvaluateRHS(system, t + h, _xNew, _dxNew);
 					_interpolator.setStep(t, h, x, _xNew, _stages[0], _dxNew);
+					result.hNext = _controller.acceptedStep(h, errMax);
+					_tOld = t;
+					_xOld = x;
 					x = _xNew;
 					dxdt = _dxNew;
-					result.hNext = _controller.acceptedStep(h, errMax);
 
 					break;
 				}
 
-				h = _controller.rejectedStep(h, errMax);
+				RejectAttempt();
+				result.hDone = h;
+				result.hNext = _controller.rejectedStep(h, errMax);
+				if (!CanRetry()) break;
+				h = result.hNext;
 
-				if (std::abs(h) < Constants::Eps)
+				if (t + h == t)
 					throw ODESolverError("Step size underflow in CashKarp_Stepper");
 			}
 
-			return result;
+			return FinishStep(std::move(result));
 		}
 
+		/// The state inside the last step comes from a shorter Cash-Karp step from its start. Cubic
+		/// interpolation of the endpoints would be far less accurate than the step itself.
 		Vector<Real> interpolate(Real t) const override {
-			return _interpolator.interpolate(t);
+			Vector<Real> state = _interpolator.interpolate(t); // also validates and handles both ends
+			if (_interpolator.isInside(t)) {
+				const ODEStepperDetail::CountingODESystem system(_sys, _interpolationEvaluations);
+				std::vector<Vector<Real>> stages;
+				Vector<Real> workspace;
+				StageEvaluator::evaluate(system, _tOld, _xOld, t - _tOld, _stages[0], stages, workspace);
+				StageEvaluator::combineSolution(_xOld, t - _tOld, stages, state);
+			}
+			return state;
 		}
 
 		bool isFSAL() const override { return false; }
@@ -339,12 +403,14 @@ namespace MML {
 			, _controller(controllerConfig()) {
 			_k.resize(DP8::extended_stages);
 			for (int i = 0; i < DP8::extended_stages; ++i)
-				_k[i].Resize(_n);
-			_workspace.Resize(_n);
-			_xNew.Resize(_n);
+				_k[i].resize(_n);
+			_workspace.resize(_n);
+			_xNew.resize(_n);
 		}
 
 		StepResult doStep(Real t, Vector<Real>& x, Vector<Real>& dxdt, Real htry, Real eps) override {
+			const auto system = TrackEvaluations(_sys);
+			ODEStepperDetail::ValidateStep(_n, t, x, dxdt, htry, eps);
 			StepResult result;
 			result.accepted = false;
 			result.funcEvals = 0;
@@ -352,49 +418,56 @@ namespace MML {
 			Real h = htry;
 
 			while (true) {
-				StageEvaluator::evaluate(_sys, t, x, h, dxdt, _k, _workspace);
+				BeginAttempt();
+				StageEvaluator::evaluate(system, t, x, h, dxdt, _k, _workspace);
 				StageEvaluator::combineSolution(x, h, _k, _xNew);
-				_sys.derivs(t + h, _xNew, _k[12]);
-				result.funcEvals += DP8::stages;
+				ODEStepperDetail::EvaluateRHS(system, t + h, _xNew, _k[12]);
 
+				const Real scaleFloor = ODEStepperDetail::ErrorScaleFloor(eps, x, _xNew);
 				Real error5NormSquared = 0;
 				Real error3NormSquared = 0;
 				for (int i = 0; i < _n; i++) {
-					Real scale = std::abs(x[i]) + std::abs(h * _k[0][i]) + Precision::DivisionSafetyThreshold;
+					const Real scale = ODEStepperDetail::RKErrorScale(x[i], _k[0][i], h, _xNew[i], scaleFloor);
 					Real error5 = 0;
 					Real error3 = 0;
 					for (int stage = 0; stage <= DP8::stages; ++stage) {
 						error5 += DP8::error5Weight(stage) * _k[stage][i];
 						error3 += DP8::error3Weight(stage) * _k[stage][i];
 					}
-					const Real normalizedError5 = error5 / scale;
-					const Real normalizedError3 = error3 / scale;
+					const Real normalizedError5 = ODEStepperDetail::ErrorRatio(error5, scale);
+					const Real normalizedError3 = ODEStepperDetail::ErrorRatio(error3, scale);
 					error5NormSquared += normalizedError5 * normalizedError5;
 					error3NormSquared += normalizedError3 * normalizedError3;
 				}
 				const Real denominator = error5NormSquared + Real(0.01) * error3NormSquared;
+				ODEStepperDetail::RequireFinite(denominator * _n, "Non-finite DOP853 error norm");
 				const Real errMax = denominator == 0 ? 0 :
 					std::abs(h) * error5NormSquared / std::sqrt(denominator * _n) / eps;
+				ODEStepperDetail::RequireFinite(errMax, "Non-finite DOP853 normalized error");
 				result.errMax = errMax;
 
 				if (errMax <= 1.0) {
 					result.accepted = true;
 					result.hDone = h;
 
-					result.funcEvals += _interpolator.setStep(_sys, t, h, x, _xNew, _k, _workspace);
+					_interpolator.setStep(system, t, h, x, _xNew, _k, _workspace);
+					result.hNext = _controller.acceptedStep(h, errMax);
 					x = _xNew;
 					dxdt = _k[12];
-					result.hNext = _controller.acceptedStep(h, errMax);
 					break;
 				}
 
-				h = _controller.rejectedStep(h, errMax);
+				RejectAttempt();
+				result.hDone = h;
+				result.hNext = _controller.rejectedStep(h, errMax);
+				if (!CanRetry()) break;
+				h = result.hNext;
 
-				if (std::abs(h) < Constants::Eps)
+				if (t + h == t)
 					throw ODESolverError("Step size underflow in DormandPrince8_Stepper");
 			}
 
-			return result;
+			return FinishStep(std::move(result));
 		}
 
 		Vector<Real> interpolate(Real t) const override {
@@ -437,7 +510,7 @@ namespace MML {
 		int _n; ///< System dimension
 
 		// Substep sequence (even numbers for modified midpoint)
-		static constexpr int KMAXX = 8; // Maximum columns in extrapolation
+		static constexpr int KMAXX = 8; // Highest zero-based extrapolation column
 		int _nseq[KMAXX + 1] = {2, 4, 6, 8, 10, 12, 14, 16, 18};
 
 		// Working arrays
@@ -448,6 +521,8 @@ namespace MML {
 		mutable Vector<Real> _dydxFinal; ///< Derivative at end of last accepted step
 		StepSizeController _controller;
 		HermiteInterpolator _interpolator;
+		Real _tOld = 0;
+		Real _eps = 1;
 
 		// Extrapolation tableau - stores results at each level
 		mutable std::vector<Vector<Real>> _d; // Differences for Neville
@@ -455,16 +530,17 @@ namespace MML {
 
 		/// @brief Modified midpoint method (Gragg's method)
 		/// Computes y(x+H) using nstep substeps of size h = H/nstep
-		void mmid(const Vector<Real>& y, const Vector<Real>& dydx, Real xs, Real htot, int nstep, Vector<Real>& yout) const {
+		void mmid(const IODESystem& system, const Vector<Real>& y, const Vector<Real>& dydx,
+			Real xs, Real htot, int nstep, Vector<Real>& yout) const {
 			Real h = htot / nstep;
-			Real h2 = 2.0 * h;
+			Real h2 = MML::Real(2.0) * h;
 
 			Vector<Real> ym = y;
 			Vector<Real> yn = y + dydx * h; // First step
 
 			Real x = xs + h;
 			Vector<Real> dyn(_n);
-			_sys.derivs(x, yn, dyn);
+			ODEStepperDetail::EvaluateRHS(system, x, yn, dyn);
 
 			// General step
 			for (int n = 1; n < nstep; n++) {
@@ -472,11 +548,12 @@ namespace MML {
 				ym = yn;
 				yn = swap;
 				x += h;
-				_sys.derivs(x, yn, dyn);
+				ODEStepperDetail::EvaluateRHS(system, x, yn, dyn);
 			}
 
 			// Last step - smoothing
 			yout = (ym + yn + dyn * h) * 0.5;
+			ODEStepperDetail::RequireVector(yout, _n, "Non-finite modified-midpoint candidate");
 		}
 
 		/// @brief Polynomial extrapolation using Neville's algorithm
@@ -496,11 +573,13 @@ namespace MML {
 					_d[0][j] = yest[j];
 				}
 			} else {
-				// Use Neville's algorithm
+				// Numerical Recipes pzextr: initialize each column, then accumulate every Neville correction.
+				yz = yest;
+				dy = yest;
 				Vector<Real> c = yest;
 
 				for (int k = 0; k < iest; k++) {
-					Real delta = 1.0 / (_xCoords[iest - k - 1] - xest);
+					Real delta = MML::Real(1.0) / (_xCoords[iest - k - 1] - xest);
 					Real f1 = xest * delta;
 					Real f2 = _xCoords[iest - k - 1] * delta;
 
@@ -510,14 +589,42 @@ namespace MML {
 						delta = c[j] - q;
 						dy[j] = f1 * delta;
 						c[j] = f2 * delta;
+						yz[j] += dy[j];
 					}
 				}
 
 				for (int j = 0; j < _n; j++) {
-					yz[j] += dy[j];
 					_d[iest][j] = dy[j];
 				}
 			}
+		}
+
+		/// Extrapolate modified midpoint results over [t, t + h] until the error estimate meets eps.
+		/// Returns the converged tableau column, or -1.
+		int extrapolate(const IODESystem& system, Real t, const Vector<Real>& x, const Vector<Real>& dxdt,
+			Real h, Real eps, Vector<Real>& yest, Vector<Real>& yerr, Real& errMax) const {
+			Vector<Real> yseq(_n);
+			for (int k = 0; k <= KMAXX; k++) {
+				// Modified midpoint with _nseq[k] substeps
+				mmid(system, x, dxdt, t, h, _nseq[k], yseq);
+
+				// The "x-coordinate" for extrapolation is (h/n)^2
+				pzextr(k, (h / _nseq[k]) * (h / _nseq[k]), yseq, yest, yerr);
+				ODEStepperDetail::RequireVector(yest, _n, "Non-finite Bulirsch-Stoer candidate");
+				ODEStepperDetail::RequireVector(yerr, _n, "Non-finite Bulirsch-Stoer error estimate");
+				if (k == 0)
+					continue; // Need at least 2 points to estimate error
+
+				const Real scaleFloor = ODEStepperDetail::ErrorScaleFloor(eps, x, yest);
+				errMax = 0;
+				for (int i = 0; i < _n; ++i) {
+					const Real scale = eps * std::max(std::abs(x[i]) + std::abs(yest[i]) + ODEStepperDetail::SmallestErrorScale, scaleFloor);
+					errMax = std::max(errMax, ODEStepperDetail::ErrorRatio(yerr[i], scale));
+				}
+				if (errMax < 1)
+					return k;
+			}
+			return -1;
 		}
 
 	public:
@@ -538,71 +645,58 @@ namespace MML {
 		}
 
 		StepResult doStep(Real t, Vector<Real>& x, Vector<Real>& dxdt, Real htry, Real eps) override {
+			const auto system = TrackEvaluations(_sys);
+			ODEStepperDetail::ValidateStep(_n, t, x, dxdt, htry, eps);
+			BeginAttempt();
 			StepResult result;
 			result.accepted = false;
-			result.funcEvals = 1; // We already have dxdt
 
-			_xOld = x;
-			_dydxOld = dxdt; // Store initial derivative for Hermite interpolation
-			Real h = htry;
+			const Real h = htry;
 
-			Vector<Real> ysav = x;
-			Vector<Real> yseq(_n), yest(_n), yerr(_n);
+			Vector<Real> yest(_n), yerr(_n);
+			const int column = extrapolate(system, t, x, dxdt, h, eps, yest, yerr, result.errMax);
+			if (column >= 0) {
+				result.accepted = true;
+				_tOld = t;
+				_eps = eps;
+				_xOld = x;
+				_dydxOld = dxdt;
+				_xNew = yest;
+				_err = yerr;
 
-			// Try step with current h, building up extrapolation tableau
-			for (int k = 0; k <= KMAXX; k++) {
-				// Modified midpoint with _nseq[k] substeps
-				mmid(ysav, dxdt, t, h, _nseq[k], yseq);
-				result.funcEvals += _nseq[k];
+				ODEStepperDetail::EvaluateRHS(system, t + h, yest, _dydxFinal);
+				result.hDone = h;
+				_interpolator.setStep(t, h, x, yest, _dydxOld, _dydxFinal);
+				// Extrapolation order grows with the converged tableau column.
+				result.hNext = _controller.acceptedStep(h, result.errMax, Real(1.0) / (2 * column + 1));
+				x = yest;
+				dxdt = _dydxFinal;
 
-				// The "x-coordinate" for extrapolation is (h/n)^2
-				Real xest = (h / _nseq[k]) * (h / _nseq[k]);
-
-				// Extrapolate
-				pzextr(k, xest, yseq, yest, yerr);
-
-				if (k > 0) { // Need at least 2 points to estimate error
-					// Compute scaled error
-					Real errMax = 0.0;
-					for (int i = 0; i < _n; ++i) {
-						Real scale = eps * (std::abs(ysav[i]) + std::abs(yest[i]) + Precision::DivisionSafetyThreshold);
-						Real errRatio = std::abs(yerr[i]) / scale;
-						errMax = std::max<Real>(errMax, errRatio);
-					}
-
-					result.errMax = errMax;
-
-					if (errMax < 1.0) {
-						// Converged!
-						result.accepted = true;
-						_xNew = yest;
-						_err = yerr;
-
-						_sys.derivs(t + h, yest, dxdt);
-						_dydxFinal = dxdt;
-						result.funcEvals++;
-						result.hDone = h;
-						_interpolator.setStep(t, h, x, yest, _dydxOld, _dydxFinal);
-						x = yest;
-						// Extrapolation order grows with the converged tableau column.
-						result.hNext = _controller.acceptedStep(h, errMax, Real(1.0) / (2 * k + 1));
-
-						return result;
-					}
-				}
+				return FinishStep(std::move(result));
 			}
 
 			// Failed to converge - reduce step size
 			result.accepted = false;
 			result.hDone = h;
 			result.errMax = Real(999.0);
+			RejectAttempt();
 			result.hNext = _controller.rejectedStep(h, result.errMax, Real(1.0) / (2 * KMAXX + 1));
 
-			return result;
+			return FinishStep(std::move(result));
 		}
 
+		/// A cubic polynomial cannot follow the long steps of this method, so the state inside the
+		/// last step comes from an extrapolation over [step start, t], to the tolerance of the step.
 		Vector<Real> interpolate(Real t) const override {
-			return _interpolator.interpolate(t);
+			Vector<Real> state = _interpolator.interpolate(t); // also validates and handles both ends
+			if (_interpolator.isInside(t)) {
+				const ODEStepperDetail::CountingODESystem system(_sys, _interpolationEvaluations);
+				Vector<Real> yest(_n), yerr(_n);
+				Real errMax = 0;
+				extrapolate(system, _tOld, _xOld, _dydxOld, t - _tOld, _eps, yest, yerr, errMax);
+				state = yest;
+			}
+			return state;
 		}
 
 		bool isFSAL() const override { return false; }
@@ -613,7 +707,7 @@ namespace MML {
 
 		int stageCount() const override { return KMAXX; }
 
-		int order() const override { return 2 * KMAXX; }
+		int order() const override { return 2 * (KMAXX + 1); }
 
 		void resetFSAL() override {
 			_controller.reset();
@@ -642,7 +736,7 @@ namespace MML {
 		int _n; ///< System dimension
 
 		// Bulirsch's original step sequence (more aggressive growth)
-		static constexpr int KMAXX = 8; // Maximum columns in extrapolation
+		static constexpr int KMAXX = 8; // Highest zero-based extrapolation column
 		int _nseq[KMAXX + 1] = {2, 4, 6, 8, 12, 16, 24, 32, 48};
 
 		// Working arrays
@@ -653,23 +747,26 @@ namespace MML {
 		mutable Vector<Real> _dydxFinal; ///< Derivative at end of last accepted step
 		StepSizeController _controller;
 		HermiteInterpolator _interpolator;
+		Real _tOld = 0;
+		Real _eps = 1;
 
-		// Extrapolation tableau for rational extrapolation
-		mutable std::vector<Vector<Real>> _d; // Differences for rational extrapolation
+		// Extrapolation tableau for the alternate polynomial sequence
+		mutable std::vector<Vector<Real>> _d; // Differences for Neville
 		mutable std::vector<Real> _xCoords;	  // x-coordinates for extrapolation
 
 		/// @brief Modified midpoint method (Gragg's method)
 		/// Computes y(x+H) using nstep substeps of size h = H/nstep
-		void mmid(const Vector<Real>& y, const Vector<Real>& dydx, Real xs, Real htot, int nstep, Vector<Real>& yout) const {
+		void mmid(const IODESystem& system, const Vector<Real>& y, const Vector<Real>& dydx,
+			Real xs, Real htot, int nstep, Vector<Real>& yout) const {
 			Real h = htot / nstep;
-			Real h2 = 2.0 * h;
+			Real h2 = MML::Real(2.0) * h;
 
 			Vector<Real> ym = y;
 			Vector<Real> yn = y + dydx * h; // First step
 
 			Real x = xs + h;
 			Vector<Real> dyn(_n);
-			_sys.derivs(x, yn, dyn);
+			ODEStepperDetail::EvaluateRHS(system, x, yn, dyn);
 
 			// General step
 			for (int n = 1; n < nstep; n++) {
@@ -677,11 +774,12 @@ namespace MML {
 				ym = yn;
 				yn = swap;
 				x += h;
-				_sys.derivs(x, yn, dyn);
+				ODEStepperDetail::EvaluateRHS(system, x, yn, dyn);
 			}
 
 			// Last step - smoothing
 			yout = (ym + yn + dyn * h) * 0.5;
+			ODEStepperDetail::RequireVector(yout, _n, "Non-finite modified-midpoint candidate");
 		}
 
 		/// @brief Polynomial extrapolation (same as pzextr but for rational stepper)
@@ -704,10 +802,12 @@ namespace MML {
 
 			// Use Neville's polynomial extrapolation (same as pzextr)
 			// This is more stable than rational extrapolation
+			yz = yest;
+			dy = yest;
 			Vector<Real> c = yest;
 
 			for (int k = 0; k < iest; k++) {
-				Real delta = 1.0 / (_xCoords[iest - k - 1] - xest);
+				Real delta = MML::Real(1.0) / (_xCoords[iest - k - 1] - xest);
 				Real f1 = xest * delta;
 				Real f2 = _xCoords[iest - k - 1] * delta;
 
@@ -717,13 +817,41 @@ namespace MML {
 					Real diff = c[j] - q;
 					dy[j] = f1 * diff;
 					c[j] = f2 * diff;
+					yz[j] += dy[j];
 				}
 			}
 
 			for (int j = 0; j < _n; j++) {
-				yz[j] += dy[j];
 				_d[iest][j] = dy[j];
 			}
+		}
+
+		/// Extrapolate modified midpoint results over [t, t + h] until the error estimate meets eps.
+		/// Returns the converged tableau column, or -1.
+		int extrapolate(const IODESystem& system, Real t, const Vector<Real>& x, const Vector<Real>& dxdt,
+			Real h, Real eps, Vector<Real>& yest, Vector<Real>& yerr, Real& errMax) const {
+			Vector<Real> yseq(_n);
+			for (int k = 0; k <= KMAXX; k++) {
+				// Modified midpoint with _nseq[k] substeps
+				mmid(system, x, dxdt, t, h, _nseq[k], yseq);
+
+				// The "x-coordinate" for extrapolation is (h/n)^2
+				rzextr(k, (h / _nseq[k]) * (h / _nseq[k]), yseq, yest, yerr);
+				ODEStepperDetail::RequireVector(yest, _n, "Non-finite Bulirsch-Stoer candidate");
+				ODEStepperDetail::RequireVector(yerr, _n, "Non-finite Bulirsch-Stoer error estimate");
+				if (k == 0)
+					continue; // Need at least 2 points to estimate error
+
+				const Real scaleFloor = ODEStepperDetail::ErrorScaleFloor(eps, x, yest);
+				errMax = 0;
+				for (int i = 0; i < _n; ++i) {
+					const Real scale = eps * std::max(std::abs(x[i]) + std::abs(yest[i]) + ODEStepperDetail::SmallestErrorScale, scaleFloor);
+					errMax = std::max(errMax, ODEStepperDetail::ErrorRatio(yerr[i], scale));
+				}
+				if (errMax < 1)
+					return k;
+			}
+			return -1;
 		}
 
 	public:
@@ -744,71 +872,58 @@ namespace MML {
 		}
 
 		StepResult doStep(Real t, Vector<Real>& x, Vector<Real>& dxdt, Real htry, Real eps) override {
+			const auto system = TrackEvaluations(_sys);
+			ODEStepperDetail::ValidateStep(_n, t, x, dxdt, htry, eps);
+			BeginAttempt();
 			StepResult result;
 			result.accepted = false;
-			result.funcEvals = 1; // We already have dxdt
 
-			_xOld = x;
-			_dydxOld = dxdt; // Store initial derivative for Hermite interpolation
-			Real h = htry;
+			const Real h = htry;
 
-			Vector<Real> ysav = x;
-			Vector<Real> yseq(_n), yest(_n), yerr(_n);
+			Vector<Real> yest(_n), yerr(_n);
+			const int column = extrapolate(system, t, x, dxdt, h, eps, yest, yerr, result.errMax);
+			if (column >= 0) {
+				result.accepted = true;
+				_tOld = t;
+				_eps = eps;
+				_xOld = x;
+				_dydxOld = dxdt;
+				_xNew = yest;
+				_err = yerr;
 
-			// Try step with current h, building up extrapolation tableau
-			for (int k = 0; k <= KMAXX; k++) {
-				// Modified midpoint with _nseq[k] substeps
-				mmid(ysav, dxdt, t, h, _nseq[k], yseq);
-				result.funcEvals += _nseq[k];
+				ODEStepperDetail::EvaluateRHS(system, t + h, yest, _dydxFinal);
+				result.hDone = h;
+				_interpolator.setStep(t, h, x, yest, _dydxOld, _dydxFinal);
+				// Extrapolation order grows with the converged tableau column.
+				result.hNext = _controller.acceptedStep(h, result.errMax, Real(1.0) / (2 * column + 1));
+				x = yest;
+				dxdt = _dydxFinal;
 
-				// The "x-coordinate" for extrapolation is (h/n)^2
-				Real xest = (h / _nseq[k]) * (h / _nseq[k]);
-
-				// Rational extrapolation
-				rzextr(k, xest, yseq, yest, yerr);
-
-				if (k > 0) { // Need at least 2 points to estimate error
-					// Compute scaled error
-					Real errMax = 0.0;
-					for (int i = 0; i < _n; ++i) {
-						Real scale = eps * (std::abs(ysav[i]) + std::abs(yest[i]) + Precision::DivisionSafetyThreshold);
-						Real errRatio = std::abs(yerr[i]) / scale;
-						errMax = std::max<Real>(errMax, errRatio);
-					}
-
-					result.errMax = errMax;
-
-					if (errMax < 1.0) {
-						// Converged!
-						result.accepted = true;
-						_xNew = yest;
-						_err = yerr;
-
-						_sys.derivs(t + h, yest, dxdt);
-						_dydxFinal = dxdt;
-						result.funcEvals++;
-						result.hDone = h;
-						_interpolator.setStep(t, h, x, yest, _dydxOld, _dydxFinal);
-						x = yest;
-						// Extrapolation order grows with the converged tableau column.
-						result.hNext = _controller.acceptedStep(h, errMax, Real(1.0) / (2 * k + 1));
-
-						return result;
-					}
-				}
+				return FinishStep(std::move(result));
 			}
 
 			// Failed to converge - reduce step size
 			result.accepted = false;
 			result.hDone = h;
 			result.errMax = Real(999.0);
+			RejectAttempt();
 			result.hNext = _controller.rejectedStep(h, result.errMax, Real(1.0) / (2 * KMAXX + 1));
 
-			return result;
+			return FinishStep(std::move(result));
 		}
 
+		/// A cubic polynomial cannot follow the long steps of this method, so the state inside the
+		/// last step comes from an extrapolation over [step start, t], to the tolerance of the step.
 		Vector<Real> interpolate(Real t) const override {
-			return _interpolator.interpolate(t);
+			Vector<Real> state = _interpolator.interpolate(t); // also validates and handles both ends
+			if (_interpolator.isInside(t)) {
+				const ODEStepperDetail::CountingODESystem system(_sys, _interpolationEvaluations);
+				Vector<Real> yest(_n), yerr(_n);
+				Real errMax = 0;
+				extrapolate(system, _tOld, _xOld, _dydxOld, t - _tOld, _eps, yest, yerr, errMax);
+				state = yest;
+			}
+			return state;
 		}
 
 		bool isFSAL() const override { return false; }
@@ -819,7 +934,7 @@ namespace MML {
 
 		int stageCount() const override { return KMAXX; }
 
-		int order() const override { return 2 * KMAXX; }
+		int order() const override { return 2 * (KMAXX + 1); }
 
 		void resetFSAL() override {
 			_controller.reset();

@@ -41,36 +41,57 @@ namespace MML
 	{
 	public:
 		Real _a, _b, _currSum;
+		Real _currAbsSum = 0;		///< Estimate of the integral of |f|
 		const IRealFunction& _func;
+		int _evaluations = 0;
+		IntegrationResult* _progress;
+		bool _checkFinite;
 
-		MidpointIntegrator(const IRealFunction& func, Real a, Real b)
-			: _func(func), _a(a), _b(b), _currSum(0.0) {}
+		MidpointIntegrator(const IRealFunction& func, Real a, Real b, IntegrationResult* progress = nullptr, bool checkFinite = true)
+			: _a(a), _b(b), _currSum(0.0), _func(func), _progress(progress), _checkFinite(checkFinite) {}
+
+		Real Evaluate(Real x) {
+			auto counted = [&](Real point) {
+				if (_progress) _progress->function_evaluations = _evaluations;
+				return _func(point);
+			};
+			return IntegrationDetail::Sample(counted, _evaluations, _checkFinite, x);
+		}
+
+		/// Allowed error: relative to the integral of |f|, as for the closed rules.
+		Real tolerance(Real eps) const {
+			return (eps + Precision::IntegrationRoundoffFloorScale) * _currAbsSum;
+		}
 
 		Real next() override {
 			int it, j;
-			Real x, tnm, sum, del, ddel;
-
+			const Real halfWidth = IntegrationDetail::HalfWidth(_a, _b);
 			_currStep++;
 			if (_currStep == 1) {
-				return (_currSum = (_b - _a) * _func(0.5 * (_a + _b)));
+				_currSum = IntegrationDetail::Product({2, halfWidth, Evaluate(std::midpoint(_a, _b))});
+				_currAbsSum = std::abs(_currSum);
 			}
 			else {
-				for (it = 1, j = 1; j < _currStep - 1; j++) 
-					it *= 3;  // Triple the subdivisions each step
-				tnm = it;
-				del = (_b - _a) / (3.0 * tnm);
-				ddel = del + del;
-				x = _a + 0.5 * del;
-				sum = 0.0;
-				for (j = 0; j < it; j++) {
-					sum += _func(x);
-					x += ddel;
-					sum += _func(x);
-					x += del;
+				for (it = 1, j = 1; j < _currStep - 1; ++j) {
+					if (it > std::numeric_limits<int>::max() / 3)
+						throw ResourceLimitError("Open integration subdivision counter exhausted");
+					it *= 3;
 				}
-				_currSum = (_currSum + (_b - _a) * sum / tnm) / 3.0;
-				return _currSum;
+				IntegrationDetail::Sum sum, absSum;
+				for (j = 0; j < it; j++) {
+					const Real first = std::lerp(_a, _b, (3 * Real(j) + Real(.5)) / (3 * Real(it)));
+					const Real second = std::lerp(_a, _b, (3 * Real(j) + Real(2.5)) / (3 * Real(it)));
+					for (Real x : {first, second}) {
+						const Real contribution = IntegrationDetail::Product({2, halfWidth, Real(1) / (3 * Real(it)), Evaluate(x)});
+						sum.Add(contribution);
+						absSum.Add(std::abs(contribution));
+					}
+				}
+				_currSum = _currSum / 3 + sum.Value();
+				_currAbsSum = _currAbsSum / 3 + absSum.Value();
 			}
+			IntegrationDetail::RequireFinite(_currSum, "Open midpoint integration");
+			return _currSum;
 		}
 	};
 
@@ -92,7 +113,7 @@ namespace MML
 
 		Real operator()(Real t) const override {
 			if (t <= 0.0) return 0.0;  // Limit as t → 0⁺
-			Real x = _a + 1.0/t - 1.0;
+			Real x = _a + MML::Real(1.0)/t - MML::Real(1.0);
 			return _func(x) / (t * t);
 		}
 	};
@@ -115,7 +136,7 @@ namespace MML
 
 		Real operator()(Real t) const override {
 			if (t <= 0.0) return 0.0;  // Limit as t → 0⁺
-			Real x = _b - 1.0/t + 1.0;
+			Real x = _b - MML::Real(1.0)/t + MML::Real(1.0);
 			return _func(x) / (t * t);
 		}
 	};
@@ -129,70 +150,60 @@ namespace MML
 	 * The step size reduction is h → h/9 (not h/4) because midpoint
 	 * refinement triples subdivisions (error goes as h², so h²→h²/9).
 	 */
-	static IntegrationResult IntegrateOpen(const IRealFunction& func, Real a, Real b,
-	                                       const Real eps = Defaults::RombergIntegrationEPS)
+	static IntegrationResult IntegrateOpenImpl(const IRealFunction& func, Real a, Real b,
+		const Real eps, IntegrationResult* progress = nullptr, bool checkFinite = true)
 	{
 		const int JMAX = Defaults::RombergIntegrationMaxSteps;
 		const int K = Defaults::RombergIntegrationUsedPnts;
+		IntegrationDetail::ValidateRefinement(a, b, eps, JMAX);
+		if (K < 2)
+			throw ArgumentError("Open Romberg interpolation order must be at least two");
 		
 		std::vector<Real> s(JMAX);
 		std::vector<Real> h(JMAX + 1);
 		
 		h[0] = 1.0;
-		MidpointIntegrator mid(func, a, b);
+		MidpointIntegrator mid(func, a, b, progress, checkFinite);
 		
 		Real ss = 0.0;
-		Real dss = 0.0;
-		
+		Real error = NoEstimate;
+
 		for (int j = 0; j < JMAX; j++)
 		{
 			s[j] = mid.next();
-			
-			if (j >= K - 1)
+			IntegrationDetail::CheckRefinement(mid, s[j], NoEstimate, j + 1);
+
+			if (IntegrationDetail::RefineExtrapolation(h, s, j, K, ss, error))
 			{
-				// Neville's algorithm for polynomial extrapolation to h=0
-				std::vector<Real> c(K), d(K);
-				int ns = 0;
-				Real dif = std::abs(h[j - K + 1]);
-				
-				for (int i = 0; i < K; i++)
-				{
-					Real dift = std::abs(h[j - K + 1 + i]);
-					if (dift < dif) { ns = i; dif = dift; }
-					c[i] = s[j - K + 1 + i];
-					d[i] = s[j - K + 1 + i];
-				}
-				
-				ss = s[j - K + 1 + ns];
-				ns--;
-				
-				for (int m = 1; m < K; m++)
-				{
-					for (int i = 0; i < K - m; i++)
-					{
-						Real ho = h[j - K + 1 + i];
-						Real hp = h[j - K + 1 + i + m];
-						Real w = c[i + 1] - d[i];
-						Real den = ho - hp;
-						if (den == 0.0)
-							return IntegrationResult(ss, std::abs(dss), j + 1, false);
-						den = w / den;
-						d[i] = hp * den;
-						c[i] = ho * den;
-					}
-					dss = (2 * (ns + 1) < (K - m)) ? c[ns + 1] : d[ns--];
-					ss += dss;
-				}
-				
-				if (std::abs(dss) <= eps * std::abs(ss) || (ss == 0.0 && dss == 0.0))
-					return IntegrationResult(ss, std::abs(dss), j + 1, true);
+				if (error <= mid.tolerance(eps))
+					return IntegrationDetail::RefinementResult(mid, ss, error, j + 1, true);
+				IntegrationDetail::CheckRefinement(mid, ss, error, j + 1);
 			}
-			
-			// h → h/9 for midpoint rule (not h/4 as in trapezoidal)
-			h[j + 1] = h[j] / 9.0;
+
+			h[j + 1] = h[j] / MML::Real(9.0);
 		}
 		
-		return IntegrationResult(ss, std::abs(dss), JMAX, false);
+		return JMAX < K ? IntegrationDetail::RefinementResult(mid, s.back(), NoEstimate, JMAX, false)
+			: IntegrationDetail::RefinementResult(mid, ss, error, JMAX, false);
+	}
+
+	static IntegrationResult IntegrateOpenCore(const IRealFunction& func, Real a, Real b,
+		const Real eps = Defaults::RombergIntegrationEPS) {
+		return IntegrateOpenImpl(func, a, b, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateOpenDetailed(const IRealFunction& func, Real a, Real b, const Real eps)
+	{
+		auto r = IntegrateOpenCore(func, a, b, eps);
+		r.algorithm_name = "IntegrateOpen";
+		return r;
+	}
+
+	static inline Real IntegrateOpen(const IRealFunction& func, Real a, Real b,
+	                                       const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateOpenCore(func, a, b, eps).ValueOrThrow("IntegrateOpen");
 	}
 
 	/*************************************************************************/
@@ -224,17 +235,31 @@ namespace MML
 	 * @example
 	 *   // ∫[0,∞) e^(-x) dx = 1
 	 *   RealFunction f{ [](Real x) { return std::exp(-x); } };
-	 *   auto result = IntegrateUpperInf(f, 0.0);
+	 *   auto result = IntegrateUpperInfCore(f, 0.0);
 	 *
 	 *   // ∫[1,∞) 1/x² dx = 1
 	 *   RealFunction g{ [](Real x) { return 1.0/(x*x); } };
-	 *   auto result = IntegrateUpperInf(g, 1.0);
+	 *   auto result = IntegrateUpperInfCore(g, 1.0);
 	 */
-	static IntegrationResult IntegrateUpperInf(const IRealFunction& func, Real a,
+	static IntegrationResult IntegrateUpperInfCore(const IRealFunction& func, Real a,
 	                                           const Real eps = Defaults::RombergIntegrationEPS)
 	{
 		UpperInfTransform transformed(func, a);
-		return IntegrateOpen(transformed, 0.0, 1.0, eps);
+		return IntegrateOpenCore(transformed, 0.0, 1.0, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateUpperInfDetailed(const IRealFunction& func, Real a, const Real eps)
+	{
+		auto r = IntegrateUpperInfCore(func, a, eps);
+		r.algorithm_name = "IntegrateUpperInf";
+		return r;
+	}
+
+	static inline Real IntegrateUpperInf(const IRealFunction& func, Real a,
+	                                           const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateUpperInfCore(func, a, eps).ValueOrThrow("IntegrateUpperInf");
 	}
 
 	/**
@@ -257,13 +282,27 @@ namespace MML
 	 * @example
 	 *   // ∫(-∞,0] e^x dx = 1
 	 *   RealFunction f{ [](Real x) { return std::exp(x); } };
-	 *   auto result = IntegrateLowerInf(f, 0.0);
+	 *   auto result = IntegrateLowerInfCore(f, 0.0);
 	 */
-	static IntegrationResult IntegrateLowerInf(const IRealFunction& func, Real b,
+	static IntegrationResult IntegrateLowerInfCore(const IRealFunction& func, Real b,
 	                                           const Real eps = Defaults::RombergIntegrationEPS)
 	{
 		LowerInfTransform transformed(func, b);
-		return IntegrateOpen(transformed, 0.0, 1.0, eps);
+		return IntegrateOpenCore(transformed, 0.0, 1.0, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateLowerInfDetailed(const IRealFunction& func, Real b, const Real eps)
+	{
+		auto r = IntegrateLowerInfCore(func, b, eps);
+		r.algorithm_name = "IntegrateLowerInf";
+		return r;
+	}
+
+	static inline Real IntegrateLowerInf(const IRealFunction& func, Real b,
+	                                           const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateLowerInfCore(func, b, eps).ValueOrThrow("IntegrateLowerInf");
 	}
 
 	/**
@@ -292,26 +331,35 @@ namespace MML
 	 * @example
 	 *   // ∫(-∞,∞) e^(-x²) dx = √π
 	 *   RealFunction gaussian{ [](Real x) { return std::exp(-x*x); } };
-	 *   auto result = IntegrateInf(gaussian);
+	 *   auto result = IntegrateInfCore(gaussian);
 	 *   // result.value ≈ 1.7724538509...
 	 *
 	 *   // ∫(-∞,∞) 1/(1+x²) dx = π
 	 *   RealFunction lorentz{ [](Real x) { return 1.0/(1.0 + x*x); } };
-	 *   auto result = IntegrateInf(lorentz);
+	 *   auto result = IntegrateInfCore(lorentz);
 	 */
-	static IntegrationResult IntegrateInf(const IRealFunction& func,
+	static IntegrationResult IntegrateInfCore(const IRealFunction& func,
 	                                      const Real eps = Defaults::RombergIntegrationEPS)
 	{
 		// Split at x = 0
-		auto left  = IntegrateLowerInf(func, 0.0, eps);
-		auto right = IntegrateUpperInf(func, 0.0, eps);
+		auto left  = IntegrateLowerInfCore(func, 0.0, eps);
+		auto right = IntegrateUpperInfCore(func, 0.0, eps);
 		
-		return IntegrationResult(
-			left.value + right.value,
-			left.error_estimate + right.error_estimate,
-			left.iterations + right.iterations,
-			left.converged && right.converged
-		);
+		return IntegrationDetail::CombineIntegrals(left, right, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateInfDetailed(const IRealFunction& func, const Real eps)
+	{
+		auto r = IntegrateInfCore(func, eps);
+		r.algorithm_name = "IntegrateInf";
+		return r;
+	}
+
+	static inline Real IntegrateInf(const IRealFunction& func,
+	                                      const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateInfCore(func, eps).ValueOrThrow("IntegrateInf");
 	}
 
 	/**
@@ -329,20 +377,29 @@ namespace MML
 	 * @example
 	 *   // Function peaked near x = 5
 	 *   RealFunction peaked{ [](Real x) { return std::exp(-(x-5)*(x-5)); } };
-	 *   auto result = IntegrateInfSplit(peaked, 5.0);  // Split near the peak
+	 *   auto result = IntegrateInfSplitCore(peaked, 5.0);  // Split near the peak
 	 */
-	static IntegrationResult IntegrateInfSplit(const IRealFunction& func, Real splitPoint,
+	static IntegrationResult IntegrateInfSplitCore(const IRealFunction& func, Real splitPoint,
 	                                           const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		auto left  = IntegrateLowerInf(func, splitPoint, eps);
-		auto right = IntegrateUpperInf(func, splitPoint, eps);
+		auto left  = IntegrateLowerInfCore(func, splitPoint, eps);
+		auto right = IntegrateUpperInfCore(func, splitPoint, eps);
 		
-		return IntegrationResult(
-			left.value + right.value,
-			left.error_estimate + right.error_estimate,
-			left.iterations + right.iterations,
-			left.converged && right.converged
-		);
+		return IntegrationDetail::CombineIntegrals(left, right, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateInfSplitDetailed(const IRealFunction& func, Real splitPoint, const Real eps)
+	{
+		auto r = IntegrateInfSplitCore(func, splitPoint, eps);
+		r.algorithm_name = "IntegrateInfSplit";
+		return r;
+	}
+
+	static inline Real IntegrateInfSplit(const IRealFunction& func, Real splitPoint,
+	                                           const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateInfSplitCore(func, splitPoint, eps).ValueOrThrow("IntegrateInfSplit");
 	}
 
 	/*************************************************************************/
@@ -380,7 +437,7 @@ namespace MML
 		Real operator()(Real t) const override {
 			// x = a + t², dx = 2t dt
 			Real x = _a + t * t;
-			return _func(x) * 2.0 * t;
+			return _func(x) * MML::Real(2.0) * t;
 		}
 	};
 
@@ -411,7 +468,7 @@ namespace MML
 		Real operator()(Real t) const override {
 			// x = b - t², dx = -2t dt, but we integrate from 0 to √(b-a) so sign absorbed
 			Real x = _b - t * t;
-			return _func(x) * 2.0 * t;
+			return _func(x) * MML::Real(2.0) * t;
 		}
 	};
 
@@ -443,16 +500,30 @@ namespace MML
 	 * @example
 	 *   // ∫[0,1] 1/√x dx = 2
 	 *   RealFunction f{ [](Real x) { return 1.0/std::sqrt(x); } };
-	 *   auto result = IntegrateLowerSingular(f, 0.0, 1.0);
+	 *   auto result = IntegrateLowerSingularCore(f, 0.0, 1.0);
 	 *   // result.value ≈ 2.0
 	 */
-	static IntegrationResult IntegrateLowerSingular(const IRealFunction& func, Real a, Real b,
+	static IntegrationResult IntegrateLowerSingularCore(const IRealFunction& func, Real a, Real b,
 	                                                const Real eps = Defaults::RombergIntegrationEPS)
 	{
 		LowerSingularTransform transformed(func, a);
 		Real upper = std::sqrt(b - a);
 		// Use open integration (midpoint) to avoid endpoint issues
-		return IntegrateOpen(transformed, 0.0, upper, eps);
+		return IntegrateOpenCore(transformed, 0.0, upper, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateLowerSingularDetailed(const IRealFunction& func, Real a, Real b, const Real eps)
+	{
+		auto r = IntegrateLowerSingularCore(func, a, b, eps);
+		r.algorithm_name = "IntegrateLowerSingular";
+		return r;
+	}
+
+	static inline Real IntegrateLowerSingular(const IRealFunction& func, Real a, Real b,
+	                                                const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateLowerSingularCore(func, a, b, eps).ValueOrThrow("IntegrateLowerSingular");
 	}
 
 	/**
@@ -474,15 +545,29 @@ namespace MML
 	 * @example
 	 *   // ∫[0,1] 1/√(1-x) dx = 2
 	 *   RealFunction f{ [](Real x) { return 1.0/std::sqrt(1.0 - x); } };
-	 *   auto result = IntegrateUpperSingular(f, 0.0, 1.0);
+	 *   auto result = IntegrateUpperSingularCore(f, 0.0, 1.0);
 	 *   // result.value ≈ 2.0
 	 */
-	static IntegrationResult IntegrateUpperSingular(const IRealFunction& func, Real a, Real b,
+	static IntegrationResult IntegrateUpperSingularCore(const IRealFunction& func, Real a, Real b,
 	                                                const Real eps = Defaults::RombergIntegrationEPS)
 	{
 		UpperSingularTransform transformed(func, b);
 		Real upper = std::sqrt(b - a);
-		return IntegrateOpen(transformed, 0.0, upper, eps);
+		return IntegrateOpenCore(transformed, 0.0, upper, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateUpperSingularDetailed(const IRealFunction& func, Real a, Real b, const Real eps)
+	{
+		auto r = IntegrateUpperSingularCore(func, a, b, eps);
+		r.algorithm_name = "IntegrateUpperSingular";
+		return r;
+	}
+
+	static inline Real IntegrateUpperSingular(const IRealFunction& func, Real a, Real b,
+	                                                const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateUpperSingularCore(func, a, b, eps).ValueOrThrow("IntegrateUpperSingular");
 	}
 
 	/**
@@ -505,22 +590,32 @@ namespace MML
 	 * @example
 	 *   // ∫[0,1] 1/√(x(1-x)) dx = π  (Beta function B(1/2, 1/2))
 	 *   RealFunction f{ [](Real x) { return 1.0/std::sqrt(x*(1.0-x)); } };
-	 *   auto result = IntegrateBothSingular(f, 0.0, 1.0);
+	 *   auto result = IntegrateBothSingularCore(f, 0.0, 1.0);
 	 *   // result.value ≈ π
 	 */
-	static IntegrationResult IntegrateBothSingular(const IRealFunction& func, Real a, Real b,
+	static IntegrationResult IntegrateBothSingularCore(const IRealFunction& func, Real a, Real b,
 	                                               const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		Real mid = 0.5 * (a + b);
-		auto left = IntegrateLowerSingular(func, a, mid, eps);
-		auto right = IntegrateUpperSingular(func, mid, b, eps);
+		IntegrationDetail::HalfWidth(a, b);
+		Real mid = std::midpoint(a, b);
+		auto left = IntegrateLowerSingularCore(func, a, mid, eps);
+		auto right = IntegrateUpperSingularCore(func, mid, b, eps);
 		
-		return IntegrationResult(
-			left.value + right.value,
-			left.error_estimate + right.error_estimate,
-			left.iterations + right.iterations,
-			left.converged && right.converged
-		);
+		return IntegrationDetail::CombineIntegrals(left, right, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateBothSingularDetailed(const IRealFunction& func, Real a, Real b, const Real eps)
+	{
+		auto r = IntegrateBothSingularCore(func, a, b, eps);
+		r.algorithm_name = "IntegrateBothSingular";
+		return r;
+	}
+
+	static inline Real IntegrateBothSingular(const IRealFunction& func, Real a, Real b,
+	                                               const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateBothSingularCore(func, a, b, eps).ValueOrThrow("IntegrateBothSingular");
 	}
 
 	/**
@@ -545,24 +640,33 @@ namespace MML
 	 * @example
 	 *   // ∫[-1,1] 1/√|x| dx = 4  (singularity at x=0)
 	 *   RealFunction f{ [](Real x) { return 1.0/std::sqrt(std::abs(x)); } };
-	 *   auto result = IntegrateInteriorSingular(f, -1.0, 1.0, 0.0);
+	 *   auto result = IntegrateInteriorSingularCore(f, -1.0, 1.0, 0.0);
 	 *   // result.value ≈ 4.0
 	 */
-	static IntegrationResult IntegrateInteriorSingular(const IRealFunction& func, Real a, Real b, Real c,
+	static IntegrationResult IntegrateInteriorSingularCore(const IRealFunction& func, Real a, Real b, Real c,
 	                                                   const Real eps = Defaults::RombergIntegrationEPS)
 	{
 		if (c <= a || c >= b)
 			throw ArgumentError("IntegrateInteriorSingular: singular point c must be in (a, b)");
 		
-		auto left = IntegrateUpperSingular(func, a, c, eps);
-		auto right = IntegrateLowerSingular(func, c, b, eps);
+		auto left = IntegrateUpperSingularCore(func, a, c, eps);
+		auto right = IntegrateLowerSingularCore(func, c, b, eps);
 		
-		return IntegrationResult(
-			left.value + right.value,
-			left.error_estimate + right.error_estimate,
-			left.iterations + right.iterations,
-			left.converged && right.converged
-		);
+		return IntegrationDetail::CombineIntegrals(left, right, eps);
+	}
+
+	/// Result-returning variant with the plain argument list (RESULT_POLICY §4).
+	static inline auto IntegrateInteriorSingularDetailed(const IRealFunction& func, Real a, Real b, Real c, const Real eps)
+	{
+		auto r = IntegrateInteriorSingularCore(func, a, b, c, eps);
+		r.algorithm_name = "IntegrateInteriorSingular";
+		return r;
+	}
+
+	static inline Real IntegrateInteriorSingular(const IRealFunction& func, Real a, Real b, Real c,
+	                                                   const Real eps = Defaults::RombergIntegrationEPS)
+	{
+		return IntegrateInteriorSingularCore(func, a, b, c, eps).ValueOrThrow("IntegrateInteriorSingular");
 	}
 
 	/*************************************************************************/
@@ -578,7 +682,7 @@ namespace MML
 	/*************************************************************************/
 
 	/// Open Romberg integration with full diagnostics
-	static IntegrationDetailedResult IntegrateOpenDetailed(
+	static inline IntegrationDetailedResult IntegrateOpenDetailed(
 		const IRealFunction& func, Real a, Real b,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
@@ -586,105 +690,105 @@ namespace MML
 		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
 			"IntegrateOpen", config,
 			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateOpen(func, a, b, eps);
+				auto r = IntegrateOpenImpl(func, a, b, eps, &result, config.check_finite);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateOpen");
 			});
 	}
 
 	/// Semi-infinite ∫[a,∞) with full diagnostics
-	static IntegrationDetailedResult IntegrateUpperInfDetailed(
+	static inline IntegrationDetailedResult IntegrateUpperInfDetailed(
 		const IRealFunction& func, Real a,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateUpperInf", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateUpperInf(func, a, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateUpperInf", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateUpperInfCore(counted, a, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateUpperInf");
 			});
 	}
 
 	/// Semi-infinite ∫(-∞,b] with full diagnostics
-	static IntegrationDetailedResult IntegrateLowerInfDetailed(
+	static inline IntegrationDetailedResult IntegrateLowerInfDetailed(
 		const IRealFunction& func, Real b,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateLowerInf", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateLowerInf(func, b, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateLowerInf", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateLowerInfCore(counted, b, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateLowerInf");
 			});
 	}
 
 	/// Full-line ∫(-∞,∞) split at 0, with full diagnostics
-	static IntegrationDetailedResult IntegrateInfDetailed(
+	static inline IntegrationDetailedResult IntegrateInfDetailed(
 		const IRealFunction& func,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateInf", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateInf(func, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateInf", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateInfCore(counted, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateInf");
 			});
 	}
 
 	/// Full-line ∫(-∞,∞) split at custom point, with full diagnostics
-	static IntegrationDetailedResult IntegrateInfSplitDetailed(
+	static inline IntegrationDetailedResult IntegrateInfSplitDetailed(
 		const IRealFunction& func, Real splitPoint,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateInfSplit", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateInfSplit(func, splitPoint, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateInfSplit", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateInfSplitCore(counted, splitPoint, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateInfSplit");
 			});
 	}
 
 	/// Lower singularity at x=a with full diagnostics
-	static IntegrationDetailedResult IntegrateLowerSingularDetailed(
+	static inline IntegrationDetailedResult IntegrateLowerSingularDetailed(
 		const IRealFunction& func, Real a, Real b,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateLowerSingular", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateLowerSingular(func, a, b, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateLowerSingular", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateLowerSingularCore(counted, a, b, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateLowerSingular");
 			});
 	}
 
 	/// Upper singularity at x=b with full diagnostics
-	static IntegrationDetailedResult IntegrateUpperSingularDetailed(
+	static inline IntegrationDetailedResult IntegrateUpperSingularDetailed(
 		const IRealFunction& func, Real a, Real b,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateUpperSingular", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateUpperSingular(func, a, b, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateUpperSingular", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateUpperSingularCore(counted, a, b, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateUpperSingular");
 			});
 	}
 
 	/// Both-endpoint singularity with full diagnostics
-	static IntegrationDetailedResult IntegrateBothSingularDetailed(
+	static inline IntegrationDetailedResult IntegrateBothSingularDetailed(
 		const IRealFunction& func, Real a, Real b,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateBothSingular", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateBothSingular(func, a, b, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateBothSingular", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateBothSingularCore(counted, a, b, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateBothSingular");
 			});
 	}
@@ -692,15 +796,15 @@ namespace MML
 	/// Interior singularity at x=c with full diagnostics.
 	/// When config.exception_policy == ConvertToStatus, invalid c values produce
 	/// AlgorithmStatus::InvalidInput instead of throwing std::invalid_argument.
-	static IntegrationDetailedResult IntegrateInteriorSingularDetailed(
+	static inline IntegrationDetailedResult IntegrateInteriorSingularDetailed(
 		const IRealFunction& func, Real a, Real b, Real c,
 		const IntegrationConfig& config = {},
 		const Real eps = Defaults::RombergIntegrationEPS)
 	{
-		return IntegrationDetail::ExecuteIntegrationDetailed<IntegrationDetailedResult>(
-			"IntegrateInteriorSingular", config,
-			[&](IntegrationDetailedResult& result) {
-				auto r = IntegrateInteriorSingular(func, a, b, c, eps);
+		return IntegrationDetail::CountedDetailed(
+			"IntegrateInteriorSingular", func, config,
+			[&](const IRealFunction& counted, IntegrationDetailedResult& result) {
+				auto r = IntegrateInteriorSingularCore(counted, a, b, c, eps);
 				IntegrationDetail::PopulateFromSimple(result, r, "IntegrateInteriorSingular");
 			});
 	}

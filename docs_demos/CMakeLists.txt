@@ -81,6 +81,7 @@ target_link_libraries(MML_DocsApp PRIVATE
     ${docs_core_target}
     ${docs_packages_target}
 )
+target_include_directories(MML_DocsApp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(MML_DocsApp PRIVATE
@@ -100,6 +101,7 @@ add_executable(MML_Ext_DocsApp
     ${MML_EXT_DEMO_SOURCES}
     ${MML_EXT_MAIN_SOURCE}
 )
+target_include_directories(MML_Ext_DocsApp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(MML_Ext_DocsApp PRIVATE ${docs_core_target} ${docs_packages_target})

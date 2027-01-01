@@ -21,7 +21,7 @@ These headers come from MML (vendored here under `libs/mml/`), not from this pac
 | Gradient-based multidimensional | Conjugate gradient (Fletcher-Reeves / Polak-Ribiere), BFGS, limited-memory BFGS | `mml/algorithms/Optimization/OptimizationMultidim.h` |
 | Box constraints | Bounds, projected gradient, box-constrained Nelder-Mead and Powell | `mml/algorithms/Optimization/OptimizationMultidim.h` |
 | General nonlinear constraints | Augmented Lagrangian for equality and inequality constraints | `mml/algorithms/Optimization/Constraints/AugmentedLagrangian.h` |
-| Dense continuous linear programming | LP model, simplex tableau and solver, LP result types and solve helpers | `mml/algorithms/Optimization/LinearProgramming.h` |
+| Dense continuous linear programming | LP model, simplex tableau and solver, LP result types and solve helpers | `mml_ext/algorithms/Optimization/LinearProgramming.h` |
 
 `OptimizationMultidim.h` aggregates the multidimensional solvers and box-constraint
 headers; Augmented Lagrangian is included separately. The MML 1D and LP headers are
@@ -108,7 +108,7 @@ same state until it stops. Existing `Minimize`/`Maximize`/`Optimize` entry point
 and run the same lifecycle to completion.
 
 The following excerpt is exercised by
-[docs_demo_iterative_lifecycle.cpp](../../docs_demos/optimization/docs_demo_iterative_lifecycle.cpp):
+[docs_demo_iterative_lifecycle.cpp](../docs_demos/optimization/docs_demo_iterative_lifecycle.cpp):
 
 ```cpp
 nsga.SetProblem(spec);
@@ -154,17 +154,17 @@ the algorithm. Rebuild C++ clients against these headers: adding the interface a
 changing SA's method qualification are source/API and ABI changes.
 
 For executable package examples, see the
-[genetic algorithm](../../docs_demos/optimization/docs_demo_genetic_algorithm.cpp),
-[iterative lifecycle](../../docs_demos/optimization/docs_demo_iterative_lifecycle.cpp),
-[simulated annealing](../../docs_demos/optimization/docs_demo_simulated_annealing.cpp),
-[NSGA-II](../../docs_demos/optimization/docs_demo_nsga2.cpp), and
-[linear programming](../../docs_demos/optimization/docs_demo_linear_programming.cpp)
+[genetic algorithm](../docs_demos/optimization/docs_demo_genetic_algorithm.cpp),
+[iterative lifecycle](../docs_demos/optimization/docs_demo_iterative_lifecycle.cpp),
+[simulated annealing](../docs_demos/optimization/docs_demo_simulated_annealing.cpp),
+[NSGA-II](../docs_demos/optimization/docs_demo_nsga2.cpp), and
+[linear programming](../docs_demos/optimization/docs_demo_linear_programming.cpp)
 demos. They are built into `MML_DocsApp`.
 
 ## File Structure
 
 ```text
-MML-Packages-Private/
+MML-Packages/
 ├── include/optimization/          # Package public headers
 │   ├── algorithms/               # GA, SA, NSGA-II, MOEA/D, package LP solver
 │   ├── core/                     # Problem types, constraints, penalty method

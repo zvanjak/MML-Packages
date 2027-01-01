@@ -15,7 +15,7 @@
 #define MML_DATA_DESCRIPTORS_H
 
 #include "MMLBase.h"
-#include "MMLExceptions.h"
+#include <mml/MMLExceptions.h>
 #include "base/Vector/Vector.h"
 
 #include <cmath>

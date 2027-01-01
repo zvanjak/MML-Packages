@@ -8,11 +8,11 @@ The MML packages are specialized domain libraries built on top of the MinimalMat
 
 | Package | Description | Key Features |
 |---------|-------------|--------------|
-| [**fourier**](fourier/README.md) | Signal Processing & Spectral Analysis | FFT, DFT, DCT, windowing, convolution, filtering |
-| [**optimization**](optimization/README.md) | Optimization Algorithms | Nelder-Mead, BFGS, genetic algorithms, multi-objective |
-| [**pde**](pde/README.md) | Partial Differential Equations | Elliptic, parabolic, hyperbolic solvers; sparse matrices |
-| [**statistics**](statistics/README.md) | Statistical Computing | Distributions, hypothesis testing, time series |
-| [**symbolic**](symbolic/README.md) | Symbolic Mathematics | Automatic differentiation, expression trees, code generation |
+| [**fourier**](README_Fourier.md) | Signal Processing & Spectral Analysis | FFT, DFT, DCT, windowing, convolution, filtering |
+| [**optimization**](README_Optimization.md) | Optimization Algorithms | Nelder-Mead, BFGS, genetic algorithms, multi-objective |
+| [**pde**](README_PDE.md) | Partial Differential Equations | Elliptic, parabolic, hyperbolic solvers; sparse matrices |
+| [**statistics**](README_Statistics.md) | Statistical Computing | Distributions, hypothesis testing, time series |
+| [**symbolic**](README_Symbolic.md) | Symbolic Mathematics | Automatic differentiation, expression trees, code generation |
 
 ## Quick Start
 
@@ -266,7 +266,7 @@ ctest --test-dir build -R "systems"
 
 ## License
 
-Licensed under the [MIT License](../LICENSE.md).
+Licensed under the [MML-Packages License](../LICENSE.md).
 
 ## See Also
 

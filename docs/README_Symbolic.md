@@ -348,8 +348,8 @@ Apply differentiation rules to expression tree:
 ## See Also
 
 - [mml_packages/README.md](../README.md) - Package overview
-- [Optimization Package](../optimization/README.md) - Uses AD for gradient-based optimization
-- [Systems Package](../systems/README.md) - Jacobians for dynamical systems
+- [Optimization Package](README_Optimization.md) - Uses AD for gradient-based optimization
+- [Systems Package](https://github.com/zvanjak/MML/blob/master/docs/systems/DynamicalSystem.md) - Jacobians for dynamical systems
 
 ## Design Notes (for contributors)
 

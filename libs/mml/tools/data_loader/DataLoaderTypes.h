@@ -15,6 +15,8 @@
 #include <mml/MMLBase.h>
 #include <mml/MMLExceptions.h>
 #include <mml/base/Vector/Vector.h>
+#include <mml/tools/IOResult.h>
+#include <mml/tools/TextIOFormat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -81,7 +83,7 @@ namespace MML {
 		inline bool IsMissingValue(const std::string& s) {
 			if (s.empty()) return true;
 			std::string lower = s;
-			std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+			std::transform(lower.begin(), lower.end(), lower.begin(), TextIO::ToLowerAscii);
 			return lower == "na" || lower == "n/a" || lower == "nan" ||
 			       lower == "null" || lower == "none" || lower == "." ||
 			       lower == "?" || lower == "-" || lower == "";
@@ -140,9 +142,19 @@ namespace MML {
 
 				switch (type) {
 					case ColumnType::REAL: {
-						std::ostringstream oss;
-						oss << std::setprecision(6) << realData[index];
-						return oss.str();
+						// Six digits when they are enough, otherwise as many as the value needs:
+						// FilterRows() decides by this text.
+						std::string text;
+						for (int digits = 6; digits <= std::numeric_limits<Real>::max_digits10; ++digits) {
+							std::ostringstream oss;
+							TextIO::ApplyClassicFormat(oss, digits);
+							oss << realData[index];
+							text = oss.str();
+							Real value = 0;
+							if (TextIO::ParseReal(text, value) && value == realData[index])
+								break;
+						}
+						return text;
 					}
 					case ColumnType::INT:
 						return std::to_string(intData[index]);
@@ -172,7 +184,7 @@ namespace MML {
 					case ColumnType::INT:
 						return static_cast<Real>(intData[index]);
 					case ColumnType::BOOL:
-						return boolData[index] ? 1.0 : 0.0;
+						return boolData[index] ? MML::Real(1.0) : MML::Real(0.0);
 					default:
 						return std::numeric_limits<Real>::quiet_NaN();
 				}
@@ -254,7 +266,7 @@ namespace MML {
 
 				// Convert int to real; missing values become NaN instead of silent zeros
 				Vector<Real> result(col.intData.size());
-				for (size_t i = 0; i < col.intData.size(); ++i)
+				for (int i = 0; i < col.intData.size(); ++i)
 					result[i] = col.IsMissing(i) ? std::numeric_limits<Real>::quiet_NaN()
 					                             : static_cast<Real>(col.intData[i]);
 				return result;
@@ -325,14 +337,14 @@ namespace MML {
 						Vector<Real> data = (col.type == ColumnType::REAL) ? col.realData :
 							[&col]() {
 								Vector<Real> r(col.intData.size());
-								for (size_t i = 0; i < col.intData.size(); ++i)
+								for (int i = 0; i < col.intData.size(); ++i)
 									r[i] = static_cast<Real>(col.intData[i]);
 								return r;
 							}();
 
 						// Filter out NaN/missing
 						std::vector<Real> valid;
-						for (size_t i = 0; i < data.size(); ++i) {
+						for (int i = 0; i < data.size(); ++i) {
 							if (!col.IsMissing(i) && !std::isnan(data[i]))
 								valid.push_back(data[i]);
 						}
@@ -340,7 +352,7 @@ namespace MML {
 						if (!valid.empty()) {
 							Real minVal = *std::min_element(valid.begin(), valid.end());
 							Real maxVal = *std::max_element(valid.begin(), valid.end());
-							Real sum = std::accumulate(valid.begin(), valid.end(), 0.0);
+							Real sum = std::accumulate(valid.begin(), valid.end(), MML::Real(0.0));
 							Real mean = sum / valid.size();
 							Real sqSum = 0.0;
 							for (Real v : valid) sqSum += (v - mean) * (v - mean);
@@ -531,23 +543,24 @@ namespace MML {
 		/////////////////////////////////////////////////////////////////////////////////////
 		/// @brief Result type for loading operations
 		/// @details Provides success/error information and loaded dataset.
-		/// Follows the pattern established by SerializeResult and VisualizerResult
+		/// Follows the pattern established by IOResult and IOResult
 		/// for consistent error handling across the tools layer.
-		struct LoadResult {
-			bool success;           ///< true if loading succeeded
+		struct [[nodiscard]] LegacyDatasetResult : IOResult {
 			std::string errorMessage;  ///< Error description (empty on success)
 			Dataset data;           ///< Loaded dataset (empty if failed)
 
 			/// @brief Create success result with loaded dataset
-			static LoadResult Success(const Dataset& dataset) {
-				return {true, "", dataset};
+			static LegacyDatasetResult From(IOResult result, Dataset dataset = {}) {
+				LegacyDatasetResult legacy;
+				static_cast<IOResult&>(legacy) = std::move(result);
+				legacy.errorMessage = legacy.message;
+				legacy.data = std::move(dataset);
+				return legacy;
 			}
-
-			/// @brief Create failure result with error message
-			static LoadResult Failure(const std::string& message) {
-				return {false, message, Dataset{}};
-			}
+			static LegacyDatasetResult Success(const Dataset& dataset) { return From(IOResult::Success(), dataset); }
+			static LegacyDatasetResult Failure(const std::string& message) { return From({false, IOError::READ_FAILED, message}); }
 		};
+		using LoadResult [[deprecated("use IOResult with a Dataset output parameter")]] = LegacyDatasetResult;
 
 	}  // namespace Data
 }  // namespace MML

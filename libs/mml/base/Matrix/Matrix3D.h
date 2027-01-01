@@ -37,7 +37,7 @@
 /// // Element access
 /// tensor[0][0][0] = 1.0;     // Bracket notation
 /// tensor(1, 2, 3) = 2.5;     // Parenthesis notation
-/// double val = tensor.At(5, 5, 5);  // Always bounds-checked
+/// double val = tensor.at(5, 5, 5);  // Always bounds-checked
 /// // Fill and apply
 /// tensor.Fill(1.0);
 /// tensor.Apply([](double x) { return x * 2.0; });
@@ -65,6 +65,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -92,6 +93,15 @@ namespace MML {
 		std::vector<Type*>   _rows;   ///< Row pointers for [i][j][k] access
 		std::vector<Type**>  _slices; ///< Slice pointers (one per slice)
 
+		void SwapStorage(Matrix3D& other) noexcept {
+			std::swap(_dim1, other._dim1);
+			std::swap(_dim2, other._dim2);
+			std::swap(_dim3, other._dim3);
+			_data.swap(other._data);
+			_rows.swap(other._rows);
+			_slices.swap(other._slices);
+		}
+
 		/// @brief Builds pointer structure for [i][j][k] access from _data.
 		void BuildPointers() {
 			_rows.resize(_dim1 * _dim2);
@@ -109,7 +119,15 @@ namespace MML {
 		static int ValidateDims(int d1, int d2, int d3) {
 			if (d1 <= 0 || d2 <= 0 || d3 <= 0)
 				throw ArgumentError("Matrix3D dimensions must be positive");
-			return d1 * d2 * d3;
+			const size_t limit = std::min(static_cast<size_t>(std::numeric_limits<int>::max()),
+				std::vector<Type>().max_size());
+			size_t count = static_cast<size_t>(d1);
+			if (count > limit / static_cast<size_t>(d2))
+				throw MatrixAllocationError("Matrix3D dimensions exceed element/index range", d1, d2);
+			count *= static_cast<size_t>(d2);
+			if (count > limit / static_cast<size_t>(d3))
+				throw MatrixAllocationError("Matrix3D dimensions exceed element/index range", d1, d3);
+			return static_cast<int>(count * static_cast<size_t>(d3));
 		}
 
 	public:
@@ -171,16 +189,8 @@ namespace MML {
 		/// @brief Copy assignment (deep copy).
 		Matrix3D& operator=(const Matrix3D& other) {
 			if (this != &other) {
-				_dim1 = other._dim1;
-				_dim2 = other._dim2;
-				_dim3 = other._dim3;
-				_data = other._data;
-				if (!_data.empty())
-					BuildPointers();
-				else {
-					_rows.clear();
-					_slices.clear();
-				}
+				Matrix3D replacement(other);
+				SwapStorage(replacement);
 			}
 			return *this;
 		}
@@ -217,7 +227,10 @@ namespace MML {
 		int size() const { return _dim1 * _dim2 * _dim3; }
 
 		/// @brief Returns true if the tensor has no elements.
-		bool isEmpty() const { return _data.empty(); }
+		bool empty() const { return _data.empty(); }
+		/// @deprecated Use empty() (CONTRACT_POLICY §11: STL-shaped protocol).
+		[[deprecated("use empty()")]]
+		bool isEmpty() const { return empty(); }
 
 		/// @brief Gets pointer to raw data (for algorithms needing contiguous memory).
 		Type* data() { return _data.data(); }
@@ -233,7 +246,7 @@ namespace MML {
 		/// @brief Bracket notation access: m[i][j][k].
 		/// @param i Slice index (first dimension).
 		/// @return Pointer to slice i (allows chained [j][k] access).
-		/// @note No bounds checking (use At() for checked access).
+		/// @note No bounds checking (use at() for checked access).
 		Type** operator[](int i) { return _slices[i]; }
 
 		/// @brief Const bracket access.
@@ -268,18 +281,25 @@ namespace MML {
 		/// @param k Column index.
 		/// @return Reference to element at (i,j,k).
 		/// @throws IndexError If any index is out of bounds.
-		Type& At(int i, int j, int k) {
+		Type& at(int i, int j, int k) {
 			if (i < 0 || i >= _dim1 || j < 0 || j >= _dim2 || k < 0 || k >= _dim3)
-				throw IndexError("Matrix3D::At index out of bounds");
+				throw IndexError("Matrix3D::at index out of bounds");
 			return _data[(i * _dim2 + j) * _dim3 + k];
 		}
 
 		/// @brief Const bounds-checked access.
-		const Type& At(int i, int j, int k) const {
+		const Type& at(int i, int j, int k) const {
 			if (i < 0 || i >= _dim1 || j < 0 || j >= _dim2 || k < 0 || k >= _dim3)
-				throw IndexError("Matrix3D::At index out of bounds");
+				throw IndexError("Matrix3D::at index out of bounds");
 			return _data[(i * _dim2 + j) * _dim3 + k];
 		}
+
+		/// @deprecated Use at() (CONTRACT_POLICY §11: STL-shaped protocol is spelled as the STL spells it).
+		[[deprecated("use at()")]]
+		Type& At(int i, int j, int k) { return at(i, j, k); }
+		/// @deprecated Use at().
+		[[deprecated("use at()")]]
+		const Type& At(int i, int j, int k) const { return at(i, j, k); }
 		/// /** @} */
 
 
@@ -293,6 +313,8 @@ namespace MML {
 		/// @brief Applies a function to all elements in-place.
 		/// @param func Unary function Type → Type.
 		void Apply(std::function<Type(Type)> func) {
+			if (!func)
+				throw NotImplementedError("Matrix3D::Apply requires a callback");
 			for (auto& elem : _data)
 				elem = func(elem);
 		}
@@ -302,13 +324,12 @@ namespace MML {
 		/// @param d2 New second dimension.
 		/// @param d3 New third dimension.
 		/// @note If dimensions match current, does nothing.
-		void Resize(int d1, int d2, int d3) {
+		void resize(int d1, int d2, int d3) {
 			if (d1 == _dim1 && d2 == _dim2 && d3 == _dim3)
 				return;
 			if (d1 > 0 && d2 > 0 && d3 > 0) {
-				_dim1 = d1; _dim2 = d2; _dim3 = d3;
-				_data.assign(d1 * d2 * d3, Type{});
-				BuildPointers();
+				Matrix3D replacement(d1, d2, d3);
+				SwapStorage(replacement);
 			} else {
 				_dim1 = _dim2 = _dim3 = 0;
 				_data.clear();
@@ -322,11 +343,10 @@ namespace MML {
 		/// @param d2 New second dimension.
 		/// @param d3 New third dimension.
 		/// @param initVal Value to initialize all elements.
-		void Resize(int d1, int d2, int d3, const Type& initVal) {
+		void resize(int d1, int d2, int d3, const Type& initVal) {
 			if (d1 > 0 && d2 > 0 && d3 > 0) {
-				_dim1 = d1; _dim2 = d2; _dim3 = d3;
-				_data.assign(d1 * d2 * d3, initVal);
-				BuildPointers();
+				Matrix3D replacement(d1, d2, d3, initVal);
+				SwapStorage(replacement);
 			} else {
 				_dim1 = _dim2 = _dim3 = 0;
 				_data.clear();
@@ -334,6 +354,13 @@ namespace MML {
 				_slices.clear();
 			}
 		}
+
+		/// @deprecated Use resize() (CONTRACT_POLICY §11: STL-shaped protocol).
+		[[deprecated("use resize()")]]
+		void Resize(int d1, int d2, int d3) { resize(d1, d2, d3); }
+		/// @deprecated Use resize().
+		[[deprecated("use resize()")]]
+		void Resize(int d1, int d2, int d3, const Type& initVal) { resize(d1, d2, d3, initVal); }
 		/// /** @} */
 
 
@@ -357,19 +384,22 @@ namespace MML {
 
 		/// @brief In-place scalar multiplication.
 		Matrix3D& operator*=(const Type& scalar) {
-			for (auto& elem : _data) elem *= scalar;
+			const Type factor = scalar; // may refer to an element of this object
+			for (auto& elem : _data) elem *= factor;
 			return *this;
 		}
 
 		/// @brief In-place scalar division.
 		Matrix3D& operator/=(const Type& scalar) {
-			for (auto& elem : _data) elem /= scalar;
+			const Type factor = scalar; // may refer to an element of this object
+			for (auto& elem : _data) elem /= factor;
 			return *this;
 		}
 
 		/// @brief In-place scalar addition.
 		Matrix3D& operator+=(const Type& scalar) {
-			for (auto& elem : _data) elem += scalar;
+			const Type factor = scalar; // may refer to an element of this object
+			for (auto& elem : _data) elem += factor;
 			return *this;
 		}
 
@@ -441,7 +471,7 @@ namespace MML {
 		/// @{ */
 
 		/// @brief Returns brief string representation "Matrix3D[d1×d2×d3]".
-		std::string ToString() const {
+		std::string to_string() const {
 			std::ostringstream oss;
 			oss << "Matrix3D[" << _dim1 << "×" << _dim2 << "×" << _dim3 << "]";
 			return oss.str();
@@ -449,7 +479,7 @@ namespace MML {
 
 		/// @brief Returns detailed string representation with all elements.
 		/// @param precision Decimal places for floating-point output.
-		std::string ToStringFull(int precision = 4) const {
+		std::string to_string(int precision) const {
 			std::ostringstream oss;
 			oss << std::fixed << std::setprecision(precision);
 			oss << "Matrix3D[" << _dim1 << "×" << _dim2 << "×" << _dim3 << "]:\n";
@@ -467,9 +497,15 @@ namespace MML {
 			}
 			return oss.str();
 		}
+		/// @deprecated Use to_string() (CONTRACT_POLICY section 11: STL spelling).
+		[[deprecated("use to_string()")]]
+		std::string ToString() const { return to_string(); }
+		/// @deprecated Use to_string(precision).
+		[[deprecated("use to_string(precision)")]]
+		std::string ToStringFull(int precision = 4) const { return to_string(precision); }
 
 		/// @brief Stream output operator.
-		friend std::ostream& operator<<(std::ostream& os, const Matrix3D& m) { return os << m.ToString(); }
+		friend std::ostream& operator<<(std::ostream& os, const Matrix3D& m) { return os << m.to_string(); }
 		/// /** @} */
 	};
 

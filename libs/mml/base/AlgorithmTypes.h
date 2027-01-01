@@ -16,6 +16,9 @@
 
 #include <string>
 #include <chrono>
+#include <cmath>
+#include <limits>
+#include <optional>
 
 namespace MML {
 
@@ -49,12 +52,24 @@ namespace MML {
 		/// User-requested tolerance is unachievable
 		ToleranceUnachievable = 6,
 		
+		/// Algorithm ran to completion but has NO convergence criterion to check
+		/// (fixed quadrature rules, direct solvers, closed-form evaluations, geometric
+		/// fallbacks). The value is usable; `converged` stays false and estimate fields
+		/// that were not computed are NoEstimate. See docs/RESULT_POLICY.md.
+		Completed = 7,
+
+		/// A storage or allocation limit prevented further progress.
+		ResourceLimitExceeded = 8,
+
+		/// No algorithm has run; a default-constructed result has no usable payload.
+		NotComputed = 9,
+		
 		/// Algorithm-specific failure (see error_message for details)
 		AlgorithmSpecificFailure = 100
 	};
 
 	/// Convert AlgorithmStatus to human-readable string.
-	inline std::string ToString(AlgorithmStatus status) {
+	inline std::string to_string(AlgorithmStatus status) {
 		switch (status) {
 			case AlgorithmStatus::Success:                return "Success";
 			case AlgorithmStatus::MaxIterationsExceeded:  return "MaxIterationsExceeded";
@@ -63,9 +78,134 @@ namespace MML {
 			case AlgorithmStatus::InvalidInput:           return "InvalidInput";
 			case AlgorithmStatus::Stalled:                return "Stalled";
 			case AlgorithmStatus::ToleranceUnachievable:  return "ToleranceUnachievable";
+			case AlgorithmStatus::Completed:              return "Completed";
+			case AlgorithmStatus::ResourceLimitExceeded:  return "ResourceLimitExceeded";
+			case AlgorithmStatus::NotComputed:            return "NotComputed";
 			case AlgorithmStatus::AlgorithmSpecificFailure: return "AlgorithmSpecificFailure";
 			default:                                      return "Unknown";
 		}
+	}
+	/// @deprecated Use to_string() (CONTRACT_POLICY section 11: STL spelling).
+	[[deprecated("use to_string()")]]
+	inline std::string ToString(AlgorithmStatus status) { return to_string(status); }
+
+	/// True when the result carries a usable value: a checked criterion was met (Success)
+	/// or the method has no criterion and ran to completion (Completed).
+	[[nodiscard]] constexpr bool IsUsable(AlgorithmStatus status) noexcept {
+		return status == AlgorithmStatus::Success || status == AlgorithmStatus::Completed;
+	}
+
+	/******************************************************************************/
+	/*****                    Estimate Sentinel                               *****/
+	/******************************************************************************/
+
+	/// Sentinel for numeric estimate fields (error estimates, achieved tolerances,
+	/// residuals) that the algorithm did NOT compute. A literal 0.0 would claim an
+	/// exact result; NaN cannot be mistaken for one. Test with HasEstimate().
+	inline constexpr Real NoEstimate = std::numeric_limits<Real>::quiet_NaN();
+
+	/// True if an estimate field holds a computed value (i.e. is not NoEstimate).
+	[[nodiscard]] inline bool HasEstimate(Real estimate) noexcept {
+		return !std::isnan(estimate);
+	}
+
+	template<class Type>
+	[[nodiscard]] std::enable_if_t<std::is_floating_point_v<Type>, bool>
+	HasEstimate(Type estimate) noexcept {
+		return !std::isnan(estimate);
+	}
+
+	template<class Type>
+	[[nodiscard]] bool HasEstimate(const std::optional<Type>& estimate) noexcept {
+		return estimate.has_value();
+	}
+
+	template<class Type>
+	[[nodiscard]] bool HasEstimate(const std::complex<Type>& estimate) noexcept {
+		return HasEstimate(estimate.real()) && HasEstimate(estimate.imag());
+	}
+
+	template<class Type, int N> class VectorN;
+	template<class Type, int N, int M> requires Field<Type> class MatrixNM;
+
+	template<class Type, int N>
+	[[nodiscard]] bool HasEstimate(const VectorN<Type, N>& estimate) noexcept {
+		for (int i = 0; i < N; ++i)
+			if (!HasEstimate(estimate[i])) return false;
+		return true;
+	}
+
+	template<class Type, int N, int M> requires Field<Type>
+	[[nodiscard]] bool HasEstimate(const MatrixNM<Type, N, M>& estimate) noexcept {
+		for (int i = 0; i < N; ++i)
+			for (int j = 0; j < M; ++j)
+				if (!HasEstimate(estimate(i, j))) return false;
+		return true;
+	}
+
+	namespace Detail {
+		template<class Scalar, int N>
+		struct VectorEstimateShape {
+			using ScalarType = Scalar;
+			static constexpr int Dimension = N;
+		};
+		template<class Scalar, int N>
+		VectorEstimateShape<Scalar, N> IdentifyVectorEstimate(const VectorN<Scalar, N>*);
+
+		template<class Error, class = void>
+		struct EstimateStorage {
+			using Type = std::optional<Error>;
+			static constexpr bool HasNaNSentinel = false;
+			static Type Unknown() { return std::nullopt; }
+		};
+
+		template<class Error>
+		struct EstimateStorage<Error, std::enable_if_t<std::is_floating_point_v<Error>>> {
+			using Type = Error;
+			static constexpr bool HasNaNSentinel = true;
+			static constexpr Type Unknown() { return std::numeric_limits<Error>::quiet_NaN(); }
+		};
+
+		template<class Scalar>
+		struct EstimateStorage<std::complex<Scalar>, std::enable_if_t<std::is_floating_point_v<Scalar>>> {
+			using Type = std::complex<Scalar>;
+			static constexpr bool HasNaNSentinel = true;
+			static constexpr Type Unknown() {
+				const auto unknown = EstimateStorage<Scalar>::Unknown();
+				return Type(unknown, unknown);
+			}
+		};
+
+		// Deduction through the base also covers Cartesian/spherical/cylindrical vectors.
+		template<class Error>
+		struct EstimateStorage<Error, std::void_t<
+			typename decltype(IdentifyVectorEstimate(static_cast<const Error*>(nullptr)))::ScalarType,
+			std::enable_if_t<EstimateStorage<typename decltype(
+				IdentifyVectorEstimate(static_cast<const Error*>(nullptr)))::ScalarType>::HasNaNSentinel>>> {
+			using Shape = decltype(IdentifyVectorEstimate(static_cast<const Error*>(nullptr)));
+			using Type = Error;
+			static constexpr bool HasNaNSentinel = true;
+			static Type Unknown() {
+				Type estimate;
+				for (int i = 0; i < Shape::Dimension; ++i)
+					estimate[i] = EstimateStorage<typename Shape::ScalarType>::Unknown();
+				return estimate;
+			}
+		};
+
+		template<class Scalar, int N, int M> requires Field<Scalar>
+		struct EstimateStorage<MatrixNM<Scalar, N, M>,
+			std::enable_if_t<EstimateStorage<Scalar>::HasNaNSentinel>> {
+			using Type = MatrixNM<Scalar, N, M>;
+			static constexpr bool HasNaNSentinel = true;
+			static Type Unknown() {
+				Type estimate;
+				for (int i = 0; i < N; ++i)
+					for (int j = 0; j < M; ++j)
+						estimate(i, j) = EstimateStorage<Scalar>::Unknown();
+				return estimate;
+			}
+		};
 	}
 
 	/******************************************************************************/
@@ -94,7 +234,7 @@ namespace MML {
 		/// - Root finding: |f(x)| < tolerance
 		/// - Eigen solvers: max residual < tolerance
 		/// - Optimization: |gradient| < tolerance or |x_{n+1} - x_n| < tolerance
-		Real tolerance = 1e-10;
+		Real tolerance = Precision::EqualityTolerance;
 		
 		/// Maximum number of iterations before giving up
 		/// Set to 0 to use algorithm-specific default
@@ -127,17 +267,18 @@ namespace MML {
 	///     // === Convergence info (from IterativeResultBase pattern) ===
 	///     bool converged = false;
 	///     int iterations_used = 0;
-	///     Real achieved_tolerance = 0.0;
-	///     AlgorithmStatus status = AlgorithmStatus::Success;
+	///     Real achieved_tolerance = NoEstimate;
+	///     AlgorithmStatus status = AlgorithmStatus::NotComputed;
 	///     std::string error_message;
 	///     
 	///     // === Diagnostics ===
 	///     std::string algorithm_name;
 	///     double elapsed_time_ms = 0.0;
-	///     Real max_residual = 0.0;  // Algorithm-specific
+	///     Real max_residual = NoEstimate;  // Algorithm-specific
 	/// };
 	struct IterativeResultBase {
-		/// True if algorithm converged within tolerance and iteration limits
+		/// True only if a convergence criterion was checked and met (status == Success).
+		/// False for Completed results (no criterion exists) and for every failure.
 		bool converged = false;
 		
 		/// Number of iterations actually performed
@@ -145,10 +286,11 @@ namespace MML {
 		
 		/// Actual achieved tolerance (may be better than requested)
 		/// Interpretation depends on algorithm (residual, error estimate, etc.)
-		Real achieved_tolerance = 0.0;
+		/// NoEstimate until the algorithm computes it (RESULT_POLICY §3; see HasEstimate()).
+		Real achieved_tolerance = NoEstimate;
 		
 		/// Structured status code for programmatic handling
-		AlgorithmStatus status = AlgorithmStatus::Success;
+		AlgorithmStatus status = AlgorithmStatus::NotComputed;
 		
 		/// Human-readable error message (empty string if successful)
 		/// Should be specific and actionable, e.g.:
@@ -166,6 +308,12 @@ namespace MML {
 		/// Number of function evaluations performed
 		/// Useful for comparing algorithm efficiency
 		int function_evaluations = 0;
+
+		/// True when the payload is usable: status is Success or Completed (RESULT_POLICY §2).
+		[[nodiscard]] bool IsSuccess() const noexcept { return IsUsable(status); }
+
+		/// Allow `if (result)` style checks; same meaning as IsSuccess().
+		explicit operator bool() const noexcept { return IsSuccess(); }
 	};
 
 	/******************************************************************************/
@@ -209,7 +357,7 @@ namespace MML {
 	/// numerical operations: structured status, message, timing, and evaluation count.
 	struct EvaluationResultBase {
 		/// Structured status code for programmatic handling
-		AlgorithmStatus status = AlgorithmStatus::Success;
+		AlgorithmStatus status = AlgorithmStatus::NotComputed;
 
 		/// Human-readable error message (empty on success)
 		std::string error_message;
@@ -223,9 +371,9 @@ namespace MML {
 		/// Number of function evaluations performed
 		int function_evaluations = 0;
 
-		/// Convenience success check for detailed APIs
+		/// True when the payload is usable: status is Success or Completed (RESULT_POLICY §2).
 		[[nodiscard]] bool IsSuccess() const noexcept {
-			return status == AlgorithmStatus::Success;
+			return IsUsable(status);
 		}
 
 		/// Allow `if (result)` style checks in user code
@@ -243,8 +391,9 @@ namespace MML {
 		/// Primary computed value
 		TValue value{};
 
-		/// Error estimate associated with the computed value
-		TError error{};
+		/// Unknown until computed: native NaN for floating/fixed-shape estimates,
+		/// empty optional for error types without a NaN representation.
+		typename Detail::EstimateStorage<TError>::Type error = Detail::EstimateStorage<TError>::Unknown();
 	};
 
 	/// Configuration for numerical differentiation algorithms.
@@ -325,6 +474,21 @@ namespace MML {
 		result.iterations_used = iterations;
 		result.achieved_tolerance = tolerance;
 		result.status = AlgorithmStatus::Success;
+		result.algorithm_name = algorithm_name;
+		result.error_message = "";
+		return result;
+	}
+
+	/// Create a Completed result: the algorithm has no convergence criterion (fixed rule,
+	/// direct method) and ran to the end. converged stays false and achieved_tolerance is
+	/// NoEstimate unless the caller supplies a genuinely computed bound afterwards.
+	template<typename ResultType>
+	ResultType MakeCompletedResult(const std::string& algorithm_name, int iterations = 0) {
+		ResultType result;
+		result.converged = false;
+		result.iterations_used = iterations;
+		result.achieved_tolerance = NoEstimate;
+		result.status = AlgorithmStatus::Completed;
 		result.algorithm_name = algorithm_name;
 		result.error_message = "";
 		return result;

@@ -10,6 +10,7 @@
 #if !defined MML_RANDOM_GENERATORS_H
 #define MML_RANDOM_GENERATORS_H
 
+#include <mml/MMLExceptions.h>
 #include <mml/algorithms/Statistics.h>
 
 #include <random>
